@@ -497,7 +497,6 @@ reject_kimi_adapter() {
     exit 1
   }
 }
-
 RAW_LAUNCH_WORDS=()
 
 raw_secondmate_launch_is_direct() {
@@ -590,7 +589,6 @@ if [ "$HARNESS" = pi-signed ] && ! command -v pi-signed >/dev/null 2>&1; then
   echo "error: pi-signed executable not found on PATH; install the signed Pi wrapper or select a different verified harness" >&2
   exit 1
 fi
-
 # config/secondmate-harness may carry optional model/effort tokens alongside the
 # harness ("<harness> [<model>] [<effort>]"). They apply only when this is a
 # --secondmate spawn and no explicit per-spawn harness/raw launch was supplied, so

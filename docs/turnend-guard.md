@@ -62,7 +62,7 @@ Before creating the endpoint, it also requires the secondmate home's `.codex/hoo
 The Stop-hook validation reads the JSON structure and requires the exact Codex guard pipeline, including `FM_TURNEND_HARNESS=codex`, so the older generic guard hook cannot satisfy the preflight.
 A skipped or failed secondmate fast-forward cannot silently launch a stale supervision surface: the preflight refuses it when its Stop backstop or checkpoint helper is stale.
 
-OpenCode, Pi, and pi-signed expose passive callbacks for this purpose.
+OpenCode, Pi, pi-signed, and Grok expose passive callbacks for this purpose.
 Their adapters fail open at the hook boundary to protect the user session but schedule one bounded follow-up when the predicate blocks.
 The generated prompts use the canonical `turn-end-guard` kind after the U+2063 `FIRSTMATE_OP: ` prefix, so Ahoy does not treat them as captain messages.
 Each passive adapter owns a loop latch.
