@@ -214,7 +214,6 @@ test_plan_only_exclusion_is_exact_name() {
   done
   pass "the plan-only exclusion releases exactly two names and nothing that merely contains them"
 }
-
 test_guard_never_classifies_mcp_tools() {
   # An MCP server names its own tools; a task or agent noun there is common and
   # has nothing to do with fleet dispatch.

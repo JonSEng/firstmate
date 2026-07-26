@@ -205,7 +205,6 @@ if [ ! -f "$CONFIG/primary-self-scheduling" ]; then
     [ "$NORMALIZED" != "$allowed" ] || exit 0
   done
 fi
-
 # CronCreate's session-local form enqueues a prompt into this same primary
 # session. It creates no agent, task, or worktree, and every later tool call
 # still crosses this guard. Permit it only after a per-home operator opt-in and
