@@ -231,6 +231,186 @@ dirty_status() {
   fi
 }
 
+tracked_dirty_status() {
+  local dir=$1
+  git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null | head -1
+}
+
+# Find incoming tracked-file collisions with local untracked paths.
+# Identical regular files are removed just before the fast-forward so Git can
+# adopt the incoming tracked copy.
+# A different local file is moved to a dated data/ backup and the update stops
+# with one exact command that restores it.
+FF_ADOPTED_UNTRACKED=()
+FF_ADOPTED_STASHES=()
+FF_ADOPTION_COLLISION=no
+
+tracked_path() {
+  git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1
+}
+
+incoming_parent_state() {
+  local dir=$1 path=$2 current=$dir relative="" component
+  local -a components
+  IFS=/ read -r -a components <<< "$path"
+  for component in "${components[@]:0:${#components[@]} - 1}"; do
+    current="$current/$component"
+    if [ -n "$relative" ]; then
+      relative="$relative/$component"
+    else
+      relative=$component
+    fi
+    if [ -L "$current" ]; then
+      if tracked_path "$dir" "$relative"; then
+        return 2
+      fi
+      INCOMING_PARENT_PATH=$relative
+      INCOMING_PARENT_KIND=symlink
+      return 0
+    fi
+    if [ -e "$current" ] && [ ! -d "$current" ]; then
+      if tracked_path "$dir" "$relative"; then
+        return 2
+      fi
+      INCOMING_PARENT_PATH=$relative
+      INCOMING_PARENT_KIND=non-directory
+      return 0
+    fi
+  done
+  return 1
+}
+
+incoming_regular_file() {
+  local dir=$1 base=$2 path=$3 record mode
+  IFS= read -r -d '' record < <(git -C "$dir" ls-tree -z "$base" -- "$path") || return 1
+  mode=${record%% *}
+  [ "$mode" = 100644 ] || [ "$mode" = 100755 ]
+}
+
+display_path() {
+  printf '%q' "$1"
+}
+
+preserve_untracked_incoming_collision() {
+  local dir=$1 label=$2 data_dir=$3 path=$4 source=$5 restore_path=$6
+  local backup_root backup suffix restore path_display backup_display
+  path_display=$(display_path "$path")
+  backup_root="$data_dir/update-collision-backups/$(date -u +%Y%m%dT%H%M%SZ)"
+  backup="$backup_root/$path"
+  mkdir -p "$(dirname "$backup")" || {
+    echo "$label: skipped: cannot create untracked-collision backup directory"
+    return 1
+  }
+  suffix=0
+  while [ -e "$backup" ] || [ -L "$backup" ]; do
+    suffix=$((suffix + 1))
+    backup="$backup_root/$path.$suffix"
+  done
+  if ! mv -- "$source" "$backup"; then
+    echo "$label: skipped: cannot preserve untracked incoming collision at $path_display"
+    return 1
+  fi
+  printf -v restore 'mv -- %q %q' "$backup" "$restore_path"
+  backup_display=$(display_path "$backup")
+  echo "$label: skipped: untracked incoming collision at $path_display preserved at $backup_display; restore with: $restore"
+}
+
+prepare_incoming_untracked_files() {
+  local dir=$1 label=$2 base=$3 data_dir=$4 path local_path parent_state
+  FF_ADOPTED_UNTRACKED=()
+  FF_ADOPTED_STASHES=()
+  FF_ADOPTION_COLLISION=no
+
+  while IFS= read -r -d '' path; do
+    local_path="$dir/$path"
+    incoming_parent_state "$dir" "$path"
+    parent_state=$?
+    case "$parent_state" in
+      0)
+        if [ "$INCOMING_PARENT_KIND" = symlink ]; then
+          echo "$label: skipped: incoming collision has an untracked symlink ancestor at $(display_path "$INCOMING_PARENT_PATH")"
+          return 1
+        fi
+        preserve_untracked_incoming_collision "$dir" "$label" "$data_dir" "$INCOMING_PARENT_PATH" \
+          "$dir/$INCOMING_PARENT_PATH" "$dir/$INCOMING_PARENT_PATH"
+        return 1
+        ;;
+      2) continue ;;
+    esac
+    if [ ! -e "$local_path" ] && [ ! -L "$local_path" ]; then
+      continue
+    fi
+    if tracked_path "$dir" "$path"; then
+      continue
+    fi
+    if [ -f "$local_path" ] && [ ! -L "$local_path" ] \
+      && incoming_regular_file "$dir" "$base" "$path" \
+      && git -C "$dir" cat-file blob "$base:$path" 2>/dev/null | cmp -s "$local_path" -; then
+      FF_ADOPTED_UNTRACKED+=("$path")
+      continue
+    fi
+
+    preserve_untracked_incoming_collision "$dir" "$label" "$data_dir" "$path" "$local_path" "$local_path"
+    return 1
+  done < <(git -C "$dir" diff --no-renames --diff-filter=A --name-only -z HEAD "$base" --)
+}
+
+remove_adopted_untracked_files() {
+  local dir=$1 label=$2 base=$3 data_dir=$4 path local_path stash
+  for path in "${FF_ADOPTED_UNTRACKED[@]}"; do
+    local_path="$dir/$path"
+    incoming_parent_state "$dir" "$path"
+    if [ "$?" -ne 1 ]; then
+      return 1
+    fi
+    stash=$(mktemp -d "$(dirname "$local_path")/.fm-ff-adopt.XXXXXX") || return 1
+    if ! mv -- "$local_path" "$stash/original"; then
+      rmdir "$stash" 2>/dev/null || true
+      return 1
+    fi
+    if ! incoming_regular_file "$dir" "$base" "$path" \
+      || ! git -C "$dir" cat-file blob "$base:$path" 2>/dev/null | cmp -s "$stash/original" -; then
+      if ! preserve_untracked_incoming_collision "$dir" "$label" "$data_dir" "$path" \
+        "$stash/original" "$local_path"; then
+        if [ ! -e "$local_path" ] && [ ! -L "$local_path" ]; then
+          mv -- "$stash/original" "$local_path" 2>/dev/null || true
+        fi
+        rmdir "$stash" 2>/dev/null || true
+        return 1
+      fi
+      rmdir "$stash" 2>/dev/null || true
+      FF_ADOPTION_COLLISION=yes
+      return 1
+    fi
+    FF_ADOPTED_STASHES+=("$stash")
+  done
+}
+
+restore_adopted_untracked_files() {
+  local dir=$1 index path stash local_path
+  for index in "${!FF_ADOPTED_STASHES[@]}"; do
+    path=${FF_ADOPTED_UNTRACKED[$index]}
+    stash=${FF_ADOPTED_STASHES[$index]}
+    local_path="$dir/$path"
+    if incoming_parent_state "$dir" "$path" \
+      || [ -e "$local_path" ] || [ -L "$local_path" ] \
+      || [ ! -f "$stash/original" ] || [ -L "$stash/original" ] \
+      || ! mv -- "$stash/original" "$local_path" \
+      || ! rmdir "$stash"; then
+      return 1
+    fi
+  done
+  FF_ADOPTED_STASHES=()
+}
+
+discard_adopted_untracked_files() {
+  local stash
+  for stash in "${FF_ADOPTED_STASHES[@]}"; do
+    rm -f -- "$stash/original" && rmdir "$stash" || return 1
+  done
+  FF_ADOPTED_STASHES=()
+}
+
 secondmate_registry_field() {
   local reg=$1 id=$2 key=$3 line value
   [ -f "$reg" ] || return 1
@@ -283,7 +463,7 @@ live_secondmate_meta_records() {
 FF_STATUS=""
 FF_INSTR=""
 ff_target() {
-  local dir=$1 label=$2 base_mode=$3 allow_detached=${4:-no} ignore_seed_marker=${5:-no}
+  local dir=$1 label=$2 base_mode=$3 allow_detached=${4:-no} collision_data_dir=${6:-"$FM_HOME/data"}
   FF_STATUS="skipped"
   FF_INSTR=""
 
@@ -332,7 +512,7 @@ ff_target() {
     return 0
   fi
 
-  if [ -n "$(dirty_status "$dir" "$ignore_seed_marker")" ]; then
+  if [ -n "$(tracked_dirty_status "$dir")" ]; then
     echo "$label: skipped: dirty working tree"
     return 0
   fi
@@ -355,10 +535,38 @@ ff_target() {
     return 0
   fi
 
+  if ! prepare_incoming_untracked_files "$dir" "$label" "$base" "$collision_data_dir"; then
+    return 0
+  fi
+
   instr=$(changed_instr "$dir" "$base")
   before=$(git -C "$dir" rev-parse --short HEAD)
+  if ! remove_adopted_untracked_files "$dir" "$label" "$base" "$collision_data_dir"; then
+    if [ "$FF_ADOPTION_COLLISION" = yes ]; then
+      if ! restore_adopted_untracked_files "$dir"; then
+        echo "$label: skipped: cannot restore identical untracked incoming file"
+      fi
+      return 0
+    fi
+    if ! restore_adopted_untracked_files "$dir"; then
+      echo "$label: skipped: cannot restore identical untracked incoming file"
+    else
+      echo "$label: skipped: cannot adopt identical untracked incoming file"
+    fi
+    return 0
+  fi
   if ! out=$(git -C "$dir" merge --ff-only "$base" 2>&1); then
-    echo "$label: skipped: fast-forward failed: $(first_line "$out")"
+    if ! restore_adopted_untracked_files "$dir"; then
+      echo "$label: skipped: cannot restore identical untracked incoming file after fast-forward failure"
+    else
+      echo "$label: skipped: fast-forward failed: $(first_line "$out")"
+    fi
+    return 0
+  fi
+  if ! discard_adopted_untracked_files; then
+    echo "$label: updated $before..$(git -C "$dir" rev-parse --short HEAD), but could not discard an adoption backup"
+    FF_STATUS="updated"
+    FF_INSTR="$instr"
     return 0
   fi
   after=$(git -C "$dir" rev-parse --short HEAD)
@@ -404,7 +612,7 @@ process_secondmate() {
   esac
   FF_SEEN_HOMES="$FF_SEEN_HOMES $home_real"
 
-  ff_target "$home_real" "secondmate $id" "$base_mode" yes yes
+  ff_target "$home_real" "secondmate $id" "$base_mode" yes yes "$home_real/data"
   if [ "$FF_STATUS" = "updated" ] && [ -n "$window" ]; then
     if [ "$nudge_requires_instr" = yes ] && [ -z "$FF_INSTR" ]; then
       return 0

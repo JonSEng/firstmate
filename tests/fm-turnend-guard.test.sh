@@ -20,6 +20,8 @@ TMP_ROOT=$(fm_test_tmproot fm-turnend-guard)
 fm_git_identity fmtest fmtest@example.invalid
 
 REQUIRED_REASON='repair missing watcher supervision with bin/fm-watch-arm.sh as its own Claude Code background task'
+CODEX_REQUIRED_REASON='repair missing watcher supervision with a foreground checkpoint: bin/fm-watch-checkpoint.sh'
+CODEX_MISSING_REASON='Codex checkpoint helper is missing or not executable'
 
 # --- PREDICATE: bin/fm-supervision-lib.sh -----------------------------------
 
@@ -102,6 +104,7 @@ install_guard_scripts() {
   cp "$ROOT/bin/fm-turnend-guard.sh" "$dir/bin/fm-turnend-guard.sh"
   cp "$ROOT/bin/fm-turnend-guard-grok.sh" "$dir/bin/fm-turnend-guard-grok.sh"
   cp "$ROOT/bin/fm-operational-input.sh" "$dir/bin/fm-operational-input.sh"
+  cp "$ROOT/bin/fm-watch-checkpoint.sh" "$dir/bin/fm-watch-checkpoint.sh"
   cp "$ROOT/bin/fm-supervision-instructions.sh" "$dir/bin/fm-supervision-instructions.sh"
   cp "$ROOT/bin/fm-harness.sh" "$dir/bin/fm-harness.sh"
   cp "$ROOT/bin/fm-primary-scope-lib.sh" "$dir/bin/fm-primary-scope-lib.sh"
@@ -109,7 +112,7 @@ install_guard_scripts() {
   cp "$ROOT/bin/fm-wake-lib.sh" "$dir/bin/fm-wake-lib.sh"
   mkdir -p "$dir/docs"
   cp -R "$ROOT/docs/supervision-protocols" "$dir/docs/supervision-protocols"
-  chmod +x "$dir/bin/fm-turnend-guard.sh" "$dir/bin/fm-turnend-guard-grok.sh" "$dir/bin/fm-operational-input.sh" "$dir/bin/fm-supervision-instructions.sh" "$dir/bin/fm-harness.sh"
+  chmod +x "$dir/bin/fm-turnend-guard.sh" "$dir/bin/fm-turnend-guard-grok.sh" "$dir/bin/fm-operational-input.sh" "$dir/bin/fm-watch-checkpoint.sh" "$dir/bin/fm-supervision-instructions.sh" "$dir/bin/fm-harness.sh"
 }
 
 mark_codex_hook_root() {
@@ -184,6 +187,12 @@ run_hook() {
   local dir=$1 stop_active=$2 home
   home=$(cd "$dir" && pwd)
   printf '{"stop_hook_active":%s}' "$stop_active" | CLAUDECODE=1 FM_HOME="$home" bash "$dir/bin/fm-turnend-guard.sh" 2>&1
+}
+
+run_codex_hook() {
+  local dir=$1 stop_active=$2 home
+  home=$(cd "$dir" && pwd)
+  printf '{"stop_hook_active":%s}' "$stop_active" | FM_TURNEND_HARNESS=codex FM_HOME="$home" bash "$dir/bin/fm-turnend-guard.sh" 2>&1
 }
 
 nonexistent_pid() {
@@ -370,6 +379,30 @@ test_hook_blocks_in_secondmate_own_home() {
   assert_contains "$out" "$REQUIRED_REASON" "block reason must contain the exact required instruction"
   assert_contains "$out" "TURN WOULD END BLIND" "block banner must read as an alarm"
   pass "fm-turnend-guard: blocks a blind turn end in a secondmate's own home (.fm-secondmate-home no longer excludes it)"
+}
+
+test_hook_codex_secondmate_blocks_stale_checkpoint_chain() {
+  local dir out status
+  dir=$(make_secondmate_dir "$TMP_ROOT/hook-codex-secondmate-stale")
+  : > "$dir/state/child.meta"
+  touch -t 202001010000 "$dir/state/.last-watcher-beat"
+  out=$(run_codex_hook "$dir" false); status=$?
+  expect_code 2 "$status" "Codex secondmate hook must block an idle turn end after its checkpoint chain goes stale"
+  assert_contains "$out" "$CODEX_REQUIRED_REASON" "Codex block must name the foreground checkpoint loop"
+  assert_not_contains "$out" "$REQUIRED_REASON" "Codex block must not give the Claude background-watcher instruction"
+  pass "fm-turnend-guard: Codex secondmate stale checkpoint chain blocks with the foreground checkpoint instruction"
+}
+
+test_hook_codex_secondmate_blocks_when_checkpoint_helper_missing() {
+  local dir out status
+  dir=$(make_secondmate_dir "$TMP_ROOT/hook-codex-secondmate-missing-helper")
+  : > "$dir/state/child.meta"
+  mv "$dir/bin/fm-watch-checkpoint.sh" "$dir/bin/fm-watch-checkpoint.sh.absent"
+  out=$(run_codex_hook "$dir" false); status=$?
+  expect_code 2 "$status" "Codex secondmate hook must block when the foreground checkpoint helper is missing"
+  assert_contains "$out" "$CODEX_MISSING_REASON" "missing-helper block must diagnose the stale checkout"
+  assert_contains "$out" "sync/update this firstmate home" "missing-helper block must name the recovery"
+  pass "fm-turnend-guard: Codex secondmate missing checkpoint helper fails loudly at turn end"
 }
 
 # Idle-by-default: an empty-queue secondmate has no in-flight meta, so the guard
@@ -620,6 +653,20 @@ test_grok_adapter_native_false_blocks_without_resume() {
   assert_contains "$out" 'TURN WOULD END BLIND' "native block must pass shared guard feedback to Grok"
   [ ! -e "$log" ] || fail "native path started grok --resume"
   pass "fm-turnend-guard-grok: native false delegates blocking feedback with zero resume processes"
+}
+
+test_codex_hook_invokes_shared_guard() {
+  local settings command
+  settings="$ROOT/.codex/hooks.json"
+  [ -f "$settings" ] || fail "tracked .codex/hooks.json is missing"
+  command=$(jq -r '.hooks.Stop[0].hooks[0].command // empty' "$settings")
+  [ -n "$command" ] || fail "Stop hook command is missing from .codex/hooks.json"
+  assert_contains "$command" 'pwd -P' "codex hook must anchor from the hook process working directory"
+  assert_contains "$command" '.codex/hooks.json' "codex hook must verify the hook-loaded firstmate root"
+  assert_contains "$command" 'fm-turnend-guard.sh' "codex hook must invoke the shared guard"
+  assert_contains "$command" 'FM_TURNEND_HARNESS=codex' "codex hook must identify its foreground-checkpoint predicate branch"
+  assert_not_contains "$command" '.cwd' "codex hook must not use payload cwd to select the guard executable"
+  pass ".codex/hooks.json: Stop hook invokes the shared primary guard"
 }
 
 test_grok_adapter_native_true_allows_without_resume() {
@@ -1122,6 +1169,8 @@ test_hook_ignores_repo_state_when_fm_home_set
 test_hook_uses_state_override
 test_hook_loop_guard_allows_retry
 test_hook_blocks_in_secondmate_own_home
+test_hook_codex_secondmate_blocks_stale_checkpoint_chain
+test_hook_codex_secondmate_blocks_when_checkpoint_helper_missing
 test_hook_silent_in_idle_secondmate_home
 test_hook_secondmate_loop_guard_allows_retry
 test_hook_secondmate_reinvoke_recovery_loop

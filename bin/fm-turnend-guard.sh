@@ -81,6 +81,12 @@ for arg in "$@"; do
   esac
 done
 
+HOOK_HARNESS=${FM_TURNEND_HARNESS:-}
+case "$HOOK_HARNESS" in
+  ''|claude|codex|opencode|pi|grok) ;;
+  *) HOOK_HARNESS= ;;
+esac
+
 # shellcheck source=bin/fm-supervision-lib.sh
 . "$SCRIPT_DIR/fm-supervision-lib.sh"
 # shellcheck source=bin/fm-primary-scope-lib.sh
@@ -145,7 +151,18 @@ else
     exit 0
   fi
 fi
-if fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME"; then
+
+# A Codex primary depends on the tracked foreground checkpoint helper rather
+# than a Claude-style background watcher task. Refuse a quiet turn end
+# explicitly when a stale secondmate checkout lacks the helper, even if a
+# leftover watcher lock and beacon happen to look healthy.
+CODEX_CHECKPOINT_MISSING=0
+if [ "$HOOK_HARNESS" = codex ] && [ ! -x "$SCRIPT_DIR/fm-watch-checkpoint.sh" ]; then
+  CODEX_CHECKPOINT_MISSING=1
+fi
+
+if [ "$CODEX_CHECKPOINT_MISSING" -eq 0 ] \
+  && fm_watcher_healthy "$STATE" "$WATCH" "$GRACE" "$FM_HOME"; then
   budget_reset
   exit 0
 fi
@@ -156,8 +173,15 @@ block_stop() {
   [ -e "$STATE/.afk" ] && afk=1
   x_mode=0
   [ -f "$CONFIG/x-mode.env" ] && x_mode=1
-  reason=$("$SCRIPT_DIR/fm-supervision-instructions.sh" --afk "$afk" --x-mode "$x_mode" --repair-line 2>/dev/null \
-    || printf '%s\n' 'tasks in flight, no live watcher - repair missing watcher supervision according to the session-start operating block before ending the turn')
+  if [ "$CODEX_CHECKPOINT_MISSING" -eq 1 ]; then
+    reason="Codex checkpoint helper is missing or not executable at $SCRIPT_DIR/fm-watch-checkpoint.sh - sync/update this firstmate home before ending the turn, then run the foreground checkpoint loop."
+  elif [ -n "$HOOK_HARNESS" ]; then
+    reason=$("$SCRIPT_DIR/fm-supervision-instructions.sh" --harness "$HOOK_HARNESS" --afk "$afk" --x-mode "$x_mode" --repair-line 2>/dev/null \
+      || printf '%s\n' 'tasks in flight, no live watcher - repair missing watcher supervision according to the session-start operating block before ending the turn')
+  else
+    reason=$("$SCRIPT_DIR/fm-supervision-instructions.sh" --afk "$afk" --x-mode "$x_mode" --repair-line 2>/dev/null \
+      || printf '%s\n' 'tasks in flight, no live watcher - repair missing watcher supervision according to the session-start operating block before ending the turn')
+  fi
   rule='━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
   {
     printf '●%s\n' "$rule"

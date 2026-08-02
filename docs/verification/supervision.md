@@ -102,6 +102,7 @@ The direct and passive mechanisms were validated across all five harnesses on 20
 | --- | --- | --- | --- |
 | Claude | 2.1.219 | Cooperative blocking `Stop` guard plus `asyncRewake` auto-arm | A fresh unsupervised session ran session start first, reclaimed a stale dead-owner lock, completed two tokenless rewake cycles with no model arm command or guard continuation, and left a competing live owner unchanged. |
 | Codex | 0.142.1 | Blocking `Stop` hook | Hook process root stayed anchored to the trusted checkout and one continuation ran. |
+| Codex | 0.144.4 | Blocking secondmate `Stop` hook | Trusted tracked hooks forced one checkpoint continuation for a stale in-flight secondmate; a fresh identity-matched checkpoint lock allowed the stop, while a missing helper blocked with stale-home recovery guidance. |
 | OpenCode | 1.17.6 | Passive `session.idle` callback | Throwing could not block, while `promptAsync` scheduled one TUI follow-up; headless remained fail-open. |
 | Pi | 0.80.5 | Passive `agent_settled` callback | Exactly one guard follow-up ran for an unhealthy cycle, with no recursion across tool turns. |
 | Grok | 0.2.112 native and 0.2.73 pre-native | Running-payload adaptive `Stop` | Native false-to-true continuation stayed in one process with two model turns and zero resume launches; the field-absent pre-native process launched exactly one guarded resume. |
@@ -142,6 +143,54 @@ Observed output:
 2.1.219 (Claude Code)
 ok - Claude 2.1.219 (Claude Code) live E2E reclaimed a stale session lock through session start, completed two tokenless Stop-owned rewake cycles, and preserved the competing-live-owner boundary
 ```
+
+### Codex secondmate hook-trust and checkpoint guard
+
+Codex `codex-cli 0.144.4` was validated on 2026-07-25 in a disposable cloned Firstmate home under the task worktree.
+The fixture had a valid `.fm-secondmate-home` marker, `state/child.meta`, and an ancient `state/.last-watcher-beat`.
+No live secondmate home or primary checkout was used.
+
+The loading gap reproduced before the fix with this exact command, deliberately omitting `--dangerously-bypass-hook-trust`:
+
+```bash
+FM_HOME="$SCRATCH_HOME" FM_ROOT_OVERRIDE="$SCRATCH_HOME" timeout 90 codex exec \
+  --ephemeral \
+  --dangerously-bypass-approvals-and-sandbox \
+  --skip-git-repo-check \
+  -c 'model_reasoning_effort="low"' \
+  --json \
+  'Do not run tools. Reply exactly IDLE_END.'
+```
+
+Observed output ended with one `agent_message` containing `IDLE_END`, `turn.completed`, and process exit 0.
+There was no Stop-hook event, `TURN WOULD END BLIND` message, or forced continuation.
+The pre-predicate gap was untrusted project-hook loading: carrying tracked `.codex/hooks.json` in the secondmate checkout did not make Codex execute it.
+
+The same live command with `--dangerously-bypass-hook-trust` produced the initial `IDLE_END`, then Codex continued by stating that it was restoring the required supervision checkpoint and executed `bin/fm-watch-checkpoint.sh --seconds 1`.
+The checkpoint returned `checkpoint: no actionable wake within 1s`.
+That second model action, with no new prompt, proves the Stop hook blocked the first stop and forced the bounded continuation.
+
+The fixed predicate was invoked through the tracked Codex Stop-hook command in the same scratch home.
+The validation commands created one in-flight child meta, used `touch -t 202001010000` for the stale case, and used a live identity-matched `.watch.lock` plus `touch state/.last-watcher-beat` for the healthy case.
+Observed transcript:
+
+```text
+$ codex --version
+codex-cli 0.144.4
+$ stale beat + in-flight child, trusted tracked Stop hook
+exit=2
+TURN WOULD END BLIND - SUPERVISION IS OFF
+repair missing watcher supervision with a foreground checkpoint: bin/fm-watch-checkpoint.sh --seconds 180.
+$ fresh beat + live identity-matched checkpoint lock
+exit=0
+output=<empty>
+$ missing checkpoint helper + in-flight child
+exit=2
+TURN WOULD END BLIND - SUPERVISION IS OFF
+Codex checkpoint helper is missing or not executable ... sync/update this firstmate home before ending the turn, then run the foreground checkpoint loop.
+```
+
+The complete scratch transcript was generated at `data/turnend-guard-repro.<suffix>/fixed-guard-transcript.txt` and remained gitignored.
 
 Current entry points:
 

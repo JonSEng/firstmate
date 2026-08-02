@@ -74,10 +74,13 @@ enable_dispatch_profile() {
 
 make_seeded_secondmate_home() {
   local home=$1 id=$2
-  mkdir -p "$home/bin" "$home/data"
+  mkdir -p "$home/bin" "$home/data" "$home/.codex"
   printf '# Firstmate\n' > "$home/AGENTS.md"
   printf '%s\n' "$id" > "$home/.fm-secondmate-home"
   printf 'charter for %s\n' "$id" > "$home/data/charter.md"
+  cp "$ROOT/bin/fm-watch-checkpoint.sh" "$home/bin/fm-watch-checkpoint.sh"
+  cp "$ROOT/bin/fm-turnend-guard.sh" "$home/bin/fm-turnend-guard.sh"
+  cp "$ROOT/.codex/hooks.json" "$home/.codex/hooks.json"
 }
 
 run_spawn() {

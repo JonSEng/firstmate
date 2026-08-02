@@ -465,7 +465,7 @@ launch_template() {
     claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --dangerously-skip-permissions __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     codex)
       if [ "$kind" = secondmate ]; then
-        printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+        printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
       else
         printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox -c "notify=[\"bash\",\"-c\",\"touch __TURNEND__\"]" "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
       fi
@@ -495,13 +495,49 @@ launch_template() {
   esac
 }
 
+RAW_LAUNCH_WORDS=()
+
+raw_secondmate_launch_is_direct() {
+  local launch=$1 command
+  case "$launch" in
+    *$'\n'*|*$'\r'*|*'|'*|*'&'*|*';'*|*'('*|*')'*|*'<'*|*'>'*|*'`'*|*'$'*|*'\\'*|*'"'*|*"'"*) return 1 ;;
+  esac
+  read -r -a RAW_LAUNCH_WORDS <<< "$launch"
+  [ "${#RAW_LAUNCH_WORDS[@]}" -gt 0 ] || return 1
+  command=${RAW_LAUNCH_WORDS[0]}
+  case "$command" in
+    [A-Za-z_]*=*) return 1 ;;
+  esac
+  case "$(basename "$command")" in
+    env|command|exec|bash|sh|dash|zsh|ksh|fish) return 1 ;;
+  esac
+}
+
+raw_launch_has_argument() {
+  local expected=$1 word
+  for word in "${RAW_LAUNCH_WORDS[@]}"; do
+    [ "$word" = "$expected" ] && return 0
+  done
+  return 1
+}
+
+RAW_LAUNCH=0
 case "$ARG3" in
   *' '*)  # raw launch command (unverified-adapter escape hatch)
+    RAW_LAUNCH=1
     LAUNCH=$ARG3
-    HARNESS=""
-    for word in $LAUNCH; do
-      case "$word" in [A-Za-z_]*=*) continue ;; *) HARNESS=$(basename "$word"); break ;; esac
-    done
+    if [ "$KIND" = secondmate ]; then
+      if ! raw_secondmate_launch_is_direct "$LAUNCH"; then
+        echo "error: refusing raw secondmate launch with shell syntax or a command wrapper; use a direct adapter command with arguments so required supervision hooks can be validated" >&2
+        exit 1
+      fi
+      HARNESS=$(basename "${RAW_LAUNCH_WORDS[0]}")
+    else
+      HARNESS=""
+      for word in $LAUNCH; do
+        case "$word" in [A-Za-z_]*=*) continue ;; *) HARNESS=$(basename "$word"); break ;; esac
+      done
+    fi
     ;;
   '')
     # No explicit harness: resolve from config. A secondmate AGENT launches on the
@@ -530,6 +566,12 @@ case "$ARG3" in
     LAUNCH=$(launch_template "$HARNESS" "$KIND") || { echo "error: unknown harness '$HARNESS'; pass a raw launch command to use an unverified adapter" >&2; exit 1; }
     ;;
 esac
+
+if [ "$KIND" = secondmate ] && [ "$RAW_LAUNCH" -eq 1 ] && [ "$HARNESS" = codex ] \
+  && ! raw_launch_has_argument --dangerously-bypass-hook-trust; then
+  echo "error: refusing raw Codex secondmate launch without --dangerously-bypass-hook-trust; add --dangerously-bypass-hook-trust to the raw command deliberately to load the required Stop hook" >&2
+  exit 1
+fi
 
 case "$HARNESS" in
   pi|pi-signed) LAUNCH="FM_PI_HARNESS=$HARNESS $LAUNCH" ;;
@@ -757,6 +799,32 @@ validate_firstmate_home_for_spawn() {
   printf '%s\n' "$abs_home"
 }
 
+validate_codex_secondmate_supervision() {
+  local home=$1 rel
+  for rel in bin/fm-watch-checkpoint.sh bin/fm-turnend-guard.sh .codex/hooks.json; do
+    if [ ! -f "$home/$rel" ]; then
+      echo "error: refusing Codex secondmate launch because a required supervision file is missing: $home/$rel" >&2
+      return 1
+    fi
+  done
+  if [ ! -x "$home/bin/fm-watch-checkpoint.sh" ] || [ ! -x "$home/bin/fm-turnend-guard.sh" ]; then
+    echo "error: refusing Codex secondmate launch because its checkpoint helper or turn-end guard is not executable: $home" >&2
+    return 1
+  fi
+  if ! grep -qF 'checkpoint: no actionable wake within' "$home/bin/fm-watch-checkpoint.sh" \
+    || ! grep -qFx 'CODEX_CHECKPOINT_MISSING=0' "$home/bin/fm-turnend-guard.sh" \
+    || ! jq -e '
+      any(.hooks.Stop[]?.hooks[]?;
+        .type == "command"
+        and (.command? | type == "string"
+          and contains("printf \"%s\" \"$payload\" | FM_TURNEND_HARNESS=codex \"$root/bin/fm-turnend-guard.sh\""))
+      )
+    ' "$home/.codex/hooks.json" >/dev/null 2>&1; then
+    echo "error: refusing Codex secondmate launch because its checkpoint or turn-end supervision contract is stale: $home" >&2
+    return 1
+  fi
+}
+
 validate_firstmate_operational_dirs() {
   local abs_home=$1 abs_active_home=$2 abs_root=$3 name dir abs_dir
   for name in data state config projects; do
@@ -809,7 +877,7 @@ if [ "$KIND" = secondmate ]; then
   # wrong-branch home is left untouched and launches as-is. The agent re-reads
   # AGENTS.md fresh on launch, so no nudge is needed here.
   if sm_primary_head=$(primary_head_commit "$FM_ROOT"); then
-    sm_ff_out=$(ff_target "$PROJ_ABS" "secondmate $ID" "$sm_primary_head" yes yes 2>&1 || true)
+    sm_ff_out=$(ff_target "$PROJ_ABS" "secondmate $ID" "$sm_primary_head" yes yes "$PROJ_ABS/data" 2>&1 || true)
     case "$sm_ff_out" in
       *': skipped:'*)
         sm_ff_line=$(first_line "$sm_ff_out")
@@ -838,6 +906,9 @@ if [ "$KIND" = secondmate ]; then
   # surface into this secondmate home (fm-config-inherit-lib.sh).
   propagate_secondmate_inheritance "$FM_HOME" "$PROJ_ABS" "$CONFIG" "$DATA" \
     || echo "warning: secondmate $ID inheritance failed for $PROJ_ABS" >&2
+  if [ "$HARNESS" = codex ]; then
+    validate_codex_secondmate_supervision "$PROJ_ABS" || exit 1
+  fi
   if [ -f "$PROJ_ABS/data/charter.md" ]; then
     BRIEF="$PROJ_ABS/data/charter.md"
   else

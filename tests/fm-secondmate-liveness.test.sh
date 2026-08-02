@@ -319,10 +319,13 @@ new_world() {
 add_sm_home() {
   local w=$1 id=$2 window=$3 harness=${4:-claude}
   local home="$w/$id"
-  mkdir -p "$home/bin" "$home/data" "$home/state" "$home/config" "$home/projects"
+  mkdir -p "$home/bin" "$home/data" "$home/state" "$home/config" "$home/projects" "$home/.codex"
   printf '%s\n' "$id" > "$home/.fm-secondmate-home"
   printf '# Firstmate\n' > "$home/AGENTS.md"
   printf 'charter\n' > "$home/data/charter.md"
+  cp "$ROOT/bin/fm-watch-checkpoint.sh" "$home/bin/fm-watch-checkpoint.sh"
+  cp "$ROOT/bin/fm-turnend-guard.sh" "$home/bin/fm-turnend-guard.sh"
+  cp "$ROOT/.codex/hooks.json" "$home/.codex/hooks.json"
   {
     printf 'window=%s\n' "$window"
     printf 'kind=secondmate\n'

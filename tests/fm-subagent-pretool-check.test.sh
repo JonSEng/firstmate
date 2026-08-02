@@ -7,13 +7,15 @@ set -u
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 CHECK="$ROOT/bin/fm-subagent-pretool-check.sh"
+SETTINGS="$ROOT/.claude/settings.json"
 TMP_ROOT=$(fm_test_tmproot fm-subagent-pretool-tests)
 PRIMARY="$TMP_ROOT/primary"
 STATE="$PRIMARY/state"
+CONFIG="$PRIMARY/config"
 OUT="$TMP_ROOT/out"
 ERR="$TMP_ROOT/err"
 
-mkdir -p "$PRIMARY/bin" "$STATE"
+mkdir -p "$PRIMARY/bin" "$STATE" "$CONFIG"
 printf '# fixture\n' > "$PRIMARY/AGENTS.md"
 git -C "$PRIMARY" init -q
 
@@ -51,6 +53,16 @@ run_tool() {
   return "$rc"
 }
 
+run_payload() {
+  local payload=$1 rc=0
+  : > "$OUT"
+  : > "$ERR"
+  printf '%s' "$payload" |
+    env FM_ROOT_OVERRIDE="$PRIMARY" FM_HOME="$PRIMARY" FM_STATE_OVERRIDE="$STATE" \
+      "$CHECK" --claude > "$OUT" 2> "$ERR" || rc=$?
+  return "$rc"
+}
+
 expect_allow() {
   local label=$1 tool=$2 rc=0
   shift 2
@@ -58,6 +70,14 @@ expect_allow() {
   [ "$rc" -eq 0 ] || fail "$label ($tool) must allow, got exit $rc: $(cat "$ERR")"
   [ ! -s "$OUT" ] || fail "$label ($tool) allow wrote stdout: $(cat "$OUT")"
   [ ! -s "$ERR" ] || fail "$label ($tool) allow wrote stderr: $(cat "$ERR")"
+}
+
+expect_payload_allow() {
+  local label=$1 payload=$2 rc=0
+  run_payload "$payload" || rc=$?
+  [ "$rc" -eq 0 ] || fail "$label must allow, got exit $rc: $(cat "$ERR")"
+  [ ! -s "$OUT" ] || fail "$label allow wrote stdout: $(cat "$OUT")"
+  [ ! -s "$ERR" ] || fail "$label allow wrote stderr: $(cat "$ERR")"
 }
 
 expect_deny() {
@@ -71,9 +91,35 @@ expect_deny() {
     || fail "$label ($tool) deny message lost its code or tool name: $(jq -r '.systemMessage' "$ERR")"
 }
 
+expect_payload_deny() {
+  local label=$1 payload=$2 rc=0 tool
+  tool=$(printf '%s' "$payload" | jq -r '.tool_name // .toolName // empty')
+  run_payload "$payload" || rc=$?
+  [ "$rc" -eq 2 ] || fail "$label ($tool) must deny with exit 2, got $rc"
+  [ ! -s "$OUT" ] || fail "$label ($tool) deny wrote stdout: $(cat "$OUT")"
+  jq -e '.hookSpecificOutput.hookEventName == "PreToolUse" and .hookSpecificOutput.permissionDecision == "deny"' "$ERR" >/dev/null 2>&1 \
+    || fail "$label ($tool) deny omitted Claude's permission decision: $(cat "$ERR")"
+}
+
 # ---------------------------------------------------------------------------
 # Delegation-shape PreToolUse guard.
 # ---------------------------------------------------------------------------
+
+test_tracked_settings_do_not_ship_permissions_deny() {
+  jq -e 'keys == ["hooks"] and (has("permissions") | not)' "$SETTINGS" >/dev/null \
+    || fail "tracked Claude settings must contain only hooks and no permissions key"
+  pass "tracked Claude settings do not ship permissions.deny"
+}
+
+test_primary_self_scheduling_flag_is_local_only() {
+  git -C "$ROOT" check-ignore -q --no-index config/primary-self-scheduling \
+    || fail "primary self-scheduling opt-in must remain gitignored"
+  ! git -C "$ROOT" check-ignore -q --no-index bin/fm-subagent-pretool-check.sh \
+    || fail "tracked delegation guard must not become gitignored"
+  ! git -C "$ROOT" check-ignore -q --no-index .claude/settings.json \
+    || fail "tracked Claude settings must not become gitignored"
+  pass "self-scheduling opt-in stays local while the guard and shared settings stay tracked"
+}
 
 test_guard_denies_every_currently_known_delegation_tool() {
   local tool
@@ -110,6 +156,41 @@ test_guard_allows_ordinary_and_observe_only_tools() {
     expect_allow "observe-or-stop tool" "$tool"
   done
   pass "the guard leaves ordinary tools and observe-or-stop operations alone"
+}
+
+test_primary_self_scheduling_requires_narrow_local_opt_in() {
+  local session_cron='{"tool_name":"CronCreate","tool_input":{"cron":"*/10 * * * *","prompt":"/ahoy","recurring":true}}'
+  local explicit_session_cron='{"tool_name":"CronCreate","tool_input":{"cron":"*/10 * * * *","prompt":"/ahoy","durable":false}}'
+
+  rm -f "$CONFIG/primary-self-scheduling"
+  expect_payload_deny "default-off self schedule" "$session_cron"
+
+  : > "$CONFIG/primary-self-scheduling"
+  expect_payload_allow "opted-in recurring self schedule" "$session_cron"
+  expect_payload_allow "opted-in explicit session-local schedule" "$explicit_session_cron"
+  expect_payload_deny "durable schedule" \
+    '{"tool_name":"CronCreate","tool_input":{"cron":"*/10 * * * *","prompt":"/ahoy","durable":true}}'
+  expect_payload_deny "expanded schedule payload" \
+    '{"tool_name":"CronCreate","tool_input":{"cron":"*/10 * * * *","prompt":"/ahoy","target":"agent"}}'
+  expect_payload_deny "missing self prompt" \
+    '{"tool_name":"CronCreate","tool_input":{"cron":"*/10 * * * *"}}'
+  expect_payload_deny "uninspectable alternate transport" \
+    '{"toolName":"CronCreate","toolInput":{"cron":"*/10 * * * *","prompt":"/ahoy"}}'
+  expect_deny "CLI-only schedule without inspectable input" CronCreate
+  rm -f "$CONFIG/primary-self-scheduling"
+
+  pass "primary self-scheduling is default-off and limited to an exact session-local CronCreate payload"
+}
+
+test_primary_self_scheduling_opt_in_does_not_release_delegation() {
+  local tool
+  : > "$CONFIG/primary-self-scheduling"
+  for tool in Task Agent Workflow RemoteTrigger Monitor ScheduleWakeup SendMessage \
+              EnterWorktree ExitWorktree CronCreate CronDelete TaskCreate TaskUpdate; do
+    expect_deny "self-scheduling opt-in delegation boundary" "$tool"
+  done
+  rm -f "$CONFIG/primary-self-scheduling"
+  pass "the self-scheduling opt-in leaves every work-creating delegation family denied"
 }
 
 test_guard_allows_session_local_todo_tools() {
@@ -276,9 +357,37 @@ test_missing_jq_stdin_transport_fails_open() {
   pass "missing jq for stdin transport fails open rather than denying every tool call"
 }
 
+test_claude_hook_registration_preserves_bash_seatbelts() {
+  jq -e '
+    [.hooks.PreToolUse[] | .hooks[].command]
+      | any(contains("fm-subagent-pretool-check.sh --claude"))
+  ' "$SETTINGS" >/dev/null || fail "Claude settings omit the delegation-shape PreToolUse guard"
+  # A stem-enumerating matcher repeats the fail-open-by-enumeration defect the
+  # script exists to remove. Match all tools and let the script be the single
+  # owner of classification.
+  jq -e '
+    [.hooks.PreToolUse[] | select(.hooks[].command | contains("fm-subagent-pretool-check.sh")) | .matcher] | .[0]
+      | . == ".*"
+  ' "$SETTINGS" >/dev/null || fail "the guard matcher must match all tools"
+  jq -e '
+    [.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[].command]
+      == [
+        "\"$CLAUDE_PROJECT_DIR\"/bin/fm-arm-pretool-check.sh --claude",
+        "\"$CLAUDE_PROJECT_DIR\"/bin/fm-cd-pretool-check.sh --claude"
+      ]
+  ' "$SETTINGS" >/dev/null || fail "Claude Bash PreToolUse must retain only the arm-shape and persistent-cd seatbelts"
+  jq -e '.hooks.Stop[0].hooks[0].command | contains("fm-turnend-guard.sh")' "$SETTINGS" >/dev/null \
+    || fail "the Stop turn-end guard changed"
+  pass "Claude wires the delegation guard, retains only non-status Bash seatbelts, and preserves the Stop guard"
+}
+
+test_tracked_settings_do_not_ship_permissions_deny
+test_primary_self_scheduling_flag_is_local_only
 test_guard_denies_every_currently_known_delegation_tool
 test_guard_denies_hypothetical_future_tools
 test_guard_allows_ordinary_and_observe_only_tools
+test_primary_self_scheduling_requires_narrow_local_opt_in
+test_primary_self_scheduling_opt_in_does_not_release_delegation
 test_guard_allows_session_local_todo_tools
 test_plan_only_exclusion_is_exact_name
 test_guard_never_classifies_mcp_tools

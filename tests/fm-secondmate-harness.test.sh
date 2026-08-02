@@ -405,10 +405,13 @@ SH
 # left absent so the spawn's propagation is what creates it.
 make_seeded_home() {
   local home=$1 id=$2
-  mkdir -p "$home/bin" "$home/data"
+  mkdir -p "$home/bin" "$home/data" "$home/.codex"
   printf '# Firstmate\n' > "$home/AGENTS.md"
   printf '%s\n' "$id" > "$home/.fm-secondmate-home"
   printf 'charter\n' > "$home/data/charter.md"
+  cp "$ROOT/bin/fm-watch-checkpoint.sh" "$home/bin/fm-watch-checkpoint.sh"
+  cp "$ROOT/bin/fm-turnend-guard.sh" "$home/bin/fm-turnend-guard.sh"
+  cp "$ROOT/.codex/hooks.json" "$home/.codex/hooks.json"
 }
 
 # spawn_secondmate <world> <id> <home> [explicit-harness]
@@ -789,7 +792,7 @@ test_spawn_explicit_harness_does_not_inherit_secondmate_harness_tokens() {
   [ "$(meta_field "$meta" model)" = default ] || fail "explicit-harness-no-tokens: meta model should stay default"
   [ "$(meta_field "$meta" effort)" = default ] || fail "explicit-harness-no-tokens: meta effort should stay default"
   launch=$(cat "$launchlog")
-  assert_contains "$launch" "codex --dangerously-bypass-approvals-and-sandbox" \
+  assert_contains "$launch" "codex --dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox" \
     "explicit-harness-no-tokens: launch did not use codex"
   assert_not_contains "$launch" "--model" "explicit-harness-no-tokens: launch must not carry a --model flag"
   assert_not_contains "$launch" "model_reasoning_effort" \
@@ -822,6 +825,170 @@ test_spawn_explicit_harness_uses_explicit_profile_axes() {
   assert_not_contains "$launch" "model_reasoning_effort=\"high\"" \
     "explicit-harness-explicit-axes: launch leaked the file's effort token"
   pass "C8 spawn: an explicit --harness still honors explicit model/effort flags"
+}
+
+test_spawn_codex_refuses_stale_supervision_files() {
+  local w sm launchlog out status
+  w="$TMP_ROOT/spawn-codex-stale-supervision"
+  sm="$w/sm"
+  launchlog="$w/launch.log"
+  make_seeded_home "$sm" sm
+  printf '# stale checkpoint helper\n' > "$sm/bin/fm-watch-checkpoint.sh"
+
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness codex 2>&1); status=$?
+
+  expect_code 1 "$status" "Codex secondmate spawn must refuse a stale checkpoint helper"
+  assert_contains "$out" "refusing Codex secondmate launch because its checkpoint or turn-end supervision contract is stale" \
+    "Codex stale-checkout refusal must diagnose its supervision surface"
+  [ ! -e "$w/home/state/sm.meta" ] || fail "Codex stale-checkout refusal wrote live secondmate metadata"
+  pass "C9 spawn: Codex secondmate refuses stale checkpoint and turn-end supervision files"
+}
+
+test_spawn_codex_refuses_base_stop_hook_fixture() {
+  local w sm launchlog out status hook_tmp
+  w="$TMP_ROOT/spawn-codex-base-stop-hook"
+  sm="$w/sm"
+  launchlog="$w/launch.log"
+  make_seeded_home "$sm" sm
+  hook_tmp="$sm/.codex/hooks.json.tmp"
+  jq '(.hooks.Stop[0].hooks[0].command) |= sub("FM_TURNEND_HARNESS=codex "; "")' \
+    "$sm/.codex/hooks.json" > "$hook_tmp"
+  mv "$hook_tmp" "$sm/.codex/hooks.json"
+
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness codex 2>&1); status=$?
+
+  expect_code 1 "$status" "Codex secondmate spawn must refuse the base Stop hook without the harness assignment"
+  assert_contains "$out" "refusing Codex secondmate launch because its checkpoint or turn-end supervision contract is stale" \
+    "Codex base-hook refusal must diagnose its stale supervision surface"
+  [ ! -e "$w/home/state/sm.meta" ] || fail "Codex base-hook refusal wrote live secondmate metadata"
+  pass "C10 spawn: Codex secondmate refuses the base Stop-hook fixture without harness identity"
+}
+
+test_spawn_raw_codex_refuses_missing_hook_trust() {
+  local w sm launchlog out status
+  w="$TMP_ROOT/spawn-raw-codex-missing-hook-trust"
+  sm="$w/sm"
+  launchlog="$w/launch.log"
+  make_seeded_home "$sm" sm
+
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" \
+    --harness 'codex --dangerously-bypass-approvals-and-sandbox' 2>&1); status=$?
+
+  expect_code 1 "$status" "raw Codex secondmate spawn must refuse a missing hook-trust flag"
+  assert_contains "$out" "--dangerously-bypass-hook-trust" \
+    "raw Codex refusal must name the missing hook-trust flag"
+  assert_contains "$out" "add --dangerously-bypass-hook-trust to the raw command deliberately" \
+    "raw Codex refusal must explain how to add the hook-trust flag"
+  [ ! -e "$w/home/state/sm.meta" ] || fail "raw Codex refusal wrote live secondmate metadata"
+  [ ! -s "$launchlog" ] || fail "raw Codex refusal sent an untrusted launch command"
+  pass "C11 spawn: a raw Codex secondmate command without hook trust is refused"
+}
+
+test_spawn_raw_codex_allows_explicit_hook_trust() {
+  local w sm meta launchlog launch out status
+  w="$TMP_ROOT/spawn-raw-codex-hook-trust"
+  sm="$w/sm"
+  launchlog="$w/launch.log"
+  make_seeded_home "$sm" sm
+
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" \
+    --harness 'codex --dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox' 2>&1); status=$?
+
+  expect_code 0 "$status" "raw Codex secondmate spawn with explicit hook trust should succeed"
+  meta="$w/home/state/sm.meta"
+  [ "$(meta_field "$meta" harness)" = codex ] || fail "raw Codex allowed launch did not record harness=codex"
+  launch=$(cat "$launchlog")
+  assert_contains "$launch" "codex --dangerously-bypass-hook-trust --dangerously-bypass-approvals-and-sandbox" \
+    "raw Codex allowed launch did not preserve its explicit hook-trust flag"
+  pass "C12 spawn: a raw Codex secondmate command with hook trust launches unchanged"
+}
+
+test_spawn_raw_secondmate_rejects_shell_syntax() {
+  local adapter w sm launchlog out status
+  for adapter in claude codex opencode pi grok; do
+    w="$TMP_ROOT/spawn-raw-$adapter-shell-syntax"
+    sm="$w/sm"
+    launchlog="$w/launch.log"
+    make_seeded_home "$sm" sm
+    out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" \
+      --harness "$adapter --test | cat" 2>&1); status=$?
+    expect_code 1 "$status" "raw $adapter secondmate launch with shell syntax must be refused"
+    assert_contains "$out" "refusing raw secondmate launch with shell syntax or a command wrapper" \
+      "raw $adapter shell-syntax refusal must explain the validation boundary"
+    [ ! -e "$w/home/state/sm.meta" ] || fail "raw $adapter shell-syntax refusal wrote live secondmate metadata"
+    [ ! -s "$launchlog" ] || fail "raw $adapter shell-syntax refusal sent a launch command"
+  done
+  pass "C13 spawn: raw secondmate launches reject shell syntax for every adapter"
+}
+
+test_spawn_raw_secondmate_rejects_command_wrappers() {
+  local label launch w sm launchlog out status
+  while IFS='^' read -r label launch; do
+    [ -n "$label" ] || continue
+    w="$TMP_ROOT/spawn-raw-wrapper-$label"
+    sm="$w/sm"
+    launchlog="$w/launch.log"
+    make_seeded_home "$sm" sm
+    out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness "$launch" 2>&1); status=$?
+    expect_code 1 "$status" "raw secondmate $label wrapper must be refused"
+    assert_contains "$out" "refusing raw secondmate launch with shell syntax or a command wrapper" \
+      "raw secondmate $label wrapper refusal must explain the validation boundary"
+  done <<'ROWS'
+env^env FOO=1 codex --dangerously-bypass-hook-trust
+subshell^( codex --dangerously-bypass-hook-trust )
+compound^codex --dangerously-bypass-hook-trust; true
+bash-c^bash -c codex
+ROWS
+  pass "C14 spawn: raw secondmate launches reject env, subshell, compound, and bash wrappers"
+}
+
+test_spawn_codex_refuses_guard_without_checkpoint_marker() {
+  local w sm launchlog out status guard_tmp
+  w="$TMP_ROOT/spawn-codex-legacy-guard"
+  sm="$w/sm"
+  launchlog="$w/launch.log"
+  make_seeded_home "$sm" sm
+  guard_tmp="$sm/bin/fm-turnend-guard.sh.tmp"
+  sed "/^CODEX_CHECKPOINT_MISSING=0$/d" "$sm/bin/fm-turnend-guard.sh" > "$guard_tmp"
+  mv "$guard_tmp" "$sm/bin/fm-turnend-guard.sh"
+  chmod +x "$sm/bin/fm-turnend-guard.sh"
+
+  out=$(spawn_secondmate_capture "$w" sm "$sm" "$launchlog" --harness codex 2>&1); status=$?
+
+  expect_code 1 "$status" "Codex secondmate spawn must refuse a guard without its checkpoint marker"
+  assert_contains "$out" "refusing Codex secondmate launch because its checkpoint or turn-end supervision contract is stale" \
+    "Codex legacy-guard refusal must diagnose its stale supervision surface"
+  [ ! -e "$w/home/state/sm.meta" ] || fail "Codex legacy-guard refusal wrote live secondmate metadata"
+  pass "C15 spawn: Codex secondmate refuses a guard lacking the checkpoint branch marker"
+}
+
+test_spawn_raw_crew_shell_syntax_unaffected() {
+  local w home proj wt fakebin launchlog id launch out status
+  w="$TMP_ROOT/spawn-raw-crew-shell-syntax"
+  home="$w/home"
+  proj="$w/project"
+  wt="$w/worktree"
+  launchlog="$w/launch.log"
+  id="raw-crew-z1"
+  fm_git_worktree "$proj" "$wt" "wt-raw-crew"
+  mkdir -p "$home/data/$id" "$home/projects" "$home/state"
+  printf 'brief\n' > "$home/data/$id/brief.md"
+  fakebin=$(make_launch_capturing_tmux "$w/tmux")
+  : > "$launchlog"
+
+  out=$(PATH="$fakebin:$BASE_PATH" TMUX="fake,1,0" CLAUDECODE=1 \
+    FM_ROOT_OVERRIDE="$ROOT" FM_HOME="$home" \
+    FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_PROJECTS_OVERRIDE="$home/projects" FM_CONFIG_OVERRIDE="$home/config" \
+    FM_SPAWN_NO_GUARD=1 FM_FAKE_PANE_PATH="$wt" FM_FAKE_LAUNCH_LOG="$launchlog" \
+    "$ROOT/bin/fm-spawn.sh" "$id" "$proj" \
+      --harness 'env FOO=1 codex --dangerously-bypass-hook-trust | cat' 2>&1); status=$?
+
+  expect_code 0 "$status" "raw crew launch with shell syntax must remain available"
+  launch=$(cat "$launchlog")
+  assert_contains "$launch" "env FOO=1 codex --dangerously-bypass-hook-trust | cat" \
+    "raw crew launch must preserve its deliberate shell-form command"
+  pass "C16 spawn: raw crew launches remain unaffected by secondmate shell-syntax validation"
 }
 
 # The harness fallback chain (secondmate-harness -> crew-harness -> own) still
@@ -871,7 +1038,7 @@ test_spawn_fallback_chain_and_crew_scout_unaffected() {
   launch=$(cat "$launchlog")
   assert_not_contains "$launch" "--model" "crew-unaffected: crew launch must not carry a --model flag"
   assert_not_contains "$launch" "--effort" "crew-unaffected: crew launch must not carry an --effort flag"
-  pass "C9 spawn: the harness fallback chain still resolves with no tokens; crew/scout launches are unaffected by this feature"
+  pass "C10 spawn: the harness fallback chain still resolves with no tokens; crew/scout launches are unaffected by this feature"
 }
 
 # ===========================================================================
@@ -2327,6 +2494,14 @@ test_spawn_explicit_model_overrides_secondmate_harness_token
 test_spawn_explicit_effort_overrides_secondmate_harness_token
 test_spawn_explicit_harness_does_not_inherit_secondmate_harness_tokens
 test_spawn_explicit_harness_uses_explicit_profile_axes
+test_spawn_codex_refuses_stale_supervision_files
+test_spawn_codex_refuses_base_stop_hook_fixture
+test_spawn_raw_codex_refuses_missing_hook_trust
+test_spawn_raw_codex_allows_explicit_hook_trust
+test_spawn_raw_secondmate_rejects_shell_syntax
+test_spawn_raw_secondmate_rejects_command_wrappers
+test_spawn_codex_refuses_guard_without_checkpoint_marker
+test_spawn_raw_crew_shell_syntax_unaffected
 test_spawn_fallback_chain_and_crew_scout_unaffected
 test_bootstrap_sweep_propagates_and_reconverges
 test_bootstrap_sweep_propagates_when_tracked_current

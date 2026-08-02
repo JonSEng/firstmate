@@ -5,6 +5,7 @@ This document is the authoritative human-readable contract for the guard that st
 The shipped mechanism is `bin/fm-subagent-pretool-check.sh`, a PreToolUse guard that denies a delegation-SHAPED tool name in a genuine primary home.
 Claude primaries should also use an untracked per-home local `permissions.deny` list as hardening for known Claude delegation tools, because it removes them from the model's schema entirely.
 That deny list must not ship in tracked `.claude/settings.json` because it is Claude-only rather than harness-agnostic, and because tracked project settings propagate into linked worktrees where they disarm legitimate crewmates.
+An optional per-home `config/primary-self-scheduling` flag allows only a session-local `CronCreate` prompt that returns to the same guarded primary.
 
 ## Why this exists
 
@@ -34,6 +35,10 @@ The scope line is therefore: wrong tool reached for, deny; wrong amount of think
 The guard is also not a dispatch-quality check.
 It says nothing about whether the resulting brief, project, or delivery mode is correct.
 
+A session-local `CronCreate` call is not delegation.
+It enqueues a prompt as another turn in the same primary session, creates no agent or workspace, and leaves every tool call made by that later turn behind the same guard.
+This is consistent with #854's reasoning: the failure it prevents is untracked work outside the primary session, while a self-scheduled status or supervision turn creates no such work.
+
 ## Shipped mechanism
 
 `bin/fm-subagent-pretool-check.sh` is the shipped layer.
@@ -47,7 +52,7 @@ agent  subagent  task  workflow  cron  schedul  worktree
 delegate  spawn  dispatch  handoff  remote  sendmessage  monitor
 ```
 
-Three exclusions keep the shape test from producing false positives.
+Three narrow exclusions keep the shape test from producing false positives without releasing delegation.
 
 - A name beginning `mcp__` is never classified.
   An MCP server chooses its own tool names, a task or agent noun there is common, and it has no bearing on fleet dispatch.
@@ -55,7 +60,10 @@ Three exclusions keep the shape test from producing false positives.
   These observe or stop work that already exists rather than creating it, and denying them at this layer could strand already-running work with no way to inspect or end it.
   A Claude primary's optional local deny list may still remove them from the schema.
   The shipped guard stays narrower on purpose so it can never be the reason a runaway task cannot be stopped.
-- `PLAN_ONLY_TOOLS`: the exact names `taskcreate` and `taskupdate` are allowed.
+- An exact Claude `CronCreate` stdin payload is allowed only when local `config/primary-self-scheduling` exists, `durable` is absent or false, and the payload contains no fields outside `cron`, `prompt`, `recurring`, and `durable`.
+  The hook rejects durable schedules, malformed or expanded payloads, alternate transports, and CLI-only calls whose input it cannot inspect.
+  The flag does not allow `ScheduleWakeup`, `CronDelete`, or any other scheduling-shaped name.
+- `PLAN_ONLY_TOOLS`: the exact names `taskcreate` and `taskupdate` are allowed unless local `config/primary-self-scheduling` exists.
   These write, which is why they are a separate list rather than more entries in the observe-or-stop one, but what they write is the harness's session-local todo list.
   That list has no executor: it spawns no agent, allocates no worktree, registers no schedule, and starts nothing that could outlive the session or escape a firstmate guard.
   So it is not the "work, agent, schedule, or isolated workspace that firstmate would not know about" the guard exists to stop, and the stem match on `task` is a false positive rather than a policy.
@@ -110,7 +118,7 @@ It is not tracked for two reasons.
 The width of the list remains a captain-owned decision, because denying some of these changes how the captain works with the primary session.
 Keep it as one flat local array that is reviewable at a glance and narrowable in one line.
 In particular `TaskOutput`, `TaskStop`, `TaskGet`, `TaskList`, and `CronList` only observe or stop work that already exists, yet the recommended local deny list still removes all five by default.
-The hook deliberately allows those five, so the shipped guard can never strand a runaway task with no way to inspect or end it, and it allows `TaskCreate` and `TaskUpdate` too, so it can never be the reason the primary cannot track its own plan.
+The hook deliberately allows those five, so the shipped guard can never strand a runaway task with no way to inspect or end it. It allows `TaskCreate` and `TaskUpdate` when self-scheduling is inactive, but denies them while the local self-scheduling opt-in is active so that continuation mode never widens the task-shaped tool surface.
 The two session-local todo tools are no longer recommended for local denial at all, because they write only the harness's session-local todo list, which has no executor and spawns nothing, so removing them from the schema removes no delegation power.
 Denying them there would instead reproduce at a stronger layer the exact false positive the shipped guard now avoids, leaving anyone who adopts this list verbatim unable to let a primary track its own plan.
 Narrowing the list further, including the five observe-or-stop names, is the captain's call, and this local list is the only layer that can remove a todo tool from the primary's schema.
@@ -118,6 +126,25 @@ Narrowing the list further, including the five observe-or-stop names, is the cap
 `permissions.allow` is a pre-approval list, not an availability list, so there is no fail-closed positive allowlist available.
 That is why any fixed deny list is fail-open against future tools and why the shape-based guard still exists.
 The hook cannot re-enable a tool removed from the schema; it only handles a tool name that still reaches PreToolUse.
+
+### Primary self-scheduling opt-in
+
+Create the local, gitignored `config/primary-self-scheduling` presence flag in a home only after the captain authorizes primary self-scheduling there.
+The flag is default-off, per-home, and not inherited by secondmate homes.
+It does not change the shipped stem list or release `FM_ALLOW_SUBAGENT`.
+
+The allowed call must reach the hook through stdin as the exact Claude `CronCreate` tool and include non-empty `cron` and `prompt` strings.
+`recurring` may be absent or boolean, and `durable` may be absent or exactly false.
+No other input fields are accepted.
+This preserves a fail-closed boundary if Claude later expands `CronCreate` with a target or execution field that could create work elsewhere.
+
+Session-local scheduled prompts die when that Claude session exits.
+They fire only by enqueuing another turn in the same primary, so a later attempt to call `Agent`, `Task`, `Workflow`, `SendMessage`, a worktree or remote tool, or `Monitor` is still denied normally.
+This is the narrow status and supervision loop case, not a second escape hatch for delegation.
+
+Claude's optional local `permissions.deny` layer is upstream of the hook.
+To use this opt-in, remove `CronCreate` from that local deny list while leaving the genuine delegation entries intact.
+The hook continues to deny `CronCreate` by default and allows it only after validating the local flag and complete input.
 
 ### Both `Task` and `Agent` are valid deny keys
 
@@ -163,6 +190,7 @@ A tool removed from the schema stays removed, so a genuinely intended use of a l
 ## Output contract
 
 - Allow returns exit 0 with both streams empty.
+- An opted-in session-local `CronCreate` returns the same empty-stream allow result.
 - Deny returns exit 2 and writes `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"},"systemMessage":"[subagent-dispatch] ..."}` to stderr.
 - Default deny mode also writes `{"decision":"deny","reason":"[subagent-dispatch] ..."}` to stdout for Grok.
 - `--claude` suppresses stdout completely, because Claude Code ignores a PreToolUse deny when stdout is nonempty.
@@ -353,7 +381,7 @@ The live consequence is confirmed by the shipped-guard result above: Claude hono
 ## Automated validation
 
 `tests/fm-subagent-pretool-check.test.sh` owns the acceptance matrix and is registered in the `pure-contract-unit` family in `bin/fm-test-run.sh`.
-It covers the tracked Claude settings boundary that forbids a `permissions` key; the match-all Claude hook registration; denial of every work-creating delegation tool by shape; denial of twelve hypothetical future tool names that appear on no list; the observe-or-stop, plan-only, and MCP exclusions; the exactness of the plan-only exclusion against six near-miss names a substring or shorter-stem widening would release; the scout-present and scout-absent message variants; the escape hatch including its fail-closed values; inertness in a linked task worktree and in a non-firstmate repo; in-scope enforcement for a marked secondmate home; both stdin transports; the empty-stdout requirement; fail-open transport behavior; and the preserved `Bash` seatbelts and `Stop` guard.
+It covers the tracked Claude settings boundary that forbids a `permissions` key; the match-all Claude hook registration; denial of every work-creating delegation tool by shape; denial of twelve hypothetical future tool names that appear on no list; the observe-or-stop, plan-only, and MCP exclusions; the exactness of the plan-only exclusion against six near-miss names a substring or shorter-stem widening would release; the default-off self-scheduling flag; the exact allowed session-local `CronCreate` payload; refusal of durable, expanded, malformed, alternate-transport, and CLI-only schedules; denial of every delegation family while the flag is present; the scout-present and scout-absent message variants; the escape hatch including its fail-closed values; inertness in a linked task worktree and in a non-firstmate repo; in-scope enforcement for a marked secondmate home; both stdin transports; the empty-stdout requirement; fail-open transport behavior; and the preserved `Bash` seatbelts and `Stop` guard.
 
 Run:
 

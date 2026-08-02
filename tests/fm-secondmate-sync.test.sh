@@ -125,7 +125,7 @@ seed_marked_home() {
 FF_OUT=""
 run_ff() {
   local dir=$1 base=$2 outfile="$TMP_ROOT/ff.out"
-  ff_target "$dir" "secondmate sm" "$base" yes yes >"$outfile" 2>&1
+  ff_target "$dir" "secondmate sm" "$base" yes yes "$dir/data" >"$outfile" 2>&1
   FF_OUT=$(cat "$outfile")
 }
 
@@ -768,6 +768,74 @@ SH
   pass "T11 spawn warns when pre-launch sync is skipped"
 }
 
+test_bootstrap_collision_backup_stays_in_secondmate_home() {
+  local w c1 before fakebin out backup
+  w=$(new_world bootstrap-collision-home)
+  c1=$(head_of "$w/main")
+  add_sm_worktree "$w" sm "$c1"
+  mkdir -p "$w/sm/data"
+  printf 'upstream tracked file\n' > "$w/main/incoming.txt"
+  git -C "$w/main" add incoming.txt
+  git -C "$w/main" commit -qm incoming
+  printf 'secondmate private file\n' > "$w/sm/incoming.txt"
+  before=$(head_of "$w/sm")
+  fakebin=$(make_fake_toolchain "$w")
+
+  out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$w/home" FM_ROOT_OVERRIDE="$w/main" \
+    "$ROOT/bin/fm-bootstrap.sh" 2>/dev/null)
+
+  assert_contains "$out" "SECONDMATE_SYNC: secondmate sm: skipped: untracked incoming collision at incoming.txt preserved at " \
+    "bootstrap collision should report the preserved secondmate file"
+  [ "$(head_of "$w/sm")" = "$before" ] || fail "bootstrap collision moved the secondmate HEAD"
+  backup=$(find "$w/sm/data/update-collision-backups" -type f -name incoming.txt -print -quit)
+  [ -n "$backup" ] || fail "bootstrap collision backup was not kept in the secondmate data directory"
+  [ "$(cat "$backup")" = "secondmate private file" ] || fail "bootstrap collision backup lost secondmate bytes"
+  assert_absent "$w/home/data/update-collision-backups" \
+    "bootstrap collision backup crossed into the primary data directory"
+  pass "bootstrap collision backups stay in the secondmate home"
+}
+
+test_spawn_collision_backup_stays_in_secondmate_home() {
+  local w c1 before fakebin err backup
+  w=$(new_world spawn-collision-home)
+  c1=$(head_of "$w/main")
+  git -C "$w/main" worktree add -q --detach "$w/sm" "$c1"
+  printf 'sm\n' > "$w/sm/.fm-secondmate-home"
+  mkdir -p "$w/sm/data"
+  printf 'charter\n' > "$w/sm/data/charter.md"
+  printf 'upstream tracked file\n' > "$w/main/incoming.txt"
+  git -C "$w/main" add incoming.txt
+  git -C "$w/main" commit -qm incoming
+  printf 'secondmate private file\n' > "$w/sm/incoming.txt"
+  before=$(head_of "$w/sm")
+  fakebin="$w/fakebin"
+  err="$w/spawn.err"
+  mkdir -p "$fakebin"
+  cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+  chmod +x "$fakebin/tmux"
+
+  PATH="$fakebin:$BASE_PATH" TMUX='' \
+    FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" \
+    FM_STATE_OVERRIDE="$w/home/state" FM_DATA_OVERRIDE="$w/home/data" \
+    FM_PROJECTS_OVERRIDE="$w/home/projects" FM_CONFIG_OVERRIDE="$w/home/config" \
+    FM_SPAWN_NO_GUARD=1 \
+    "$ROOT/bin/fm-spawn.sh" sm "$w/sm" codex --secondmate >/dev/null 2>"$err" || true
+
+  assert_contains "$(cat "$err")" \
+    "warning: secondmate sm sync skipped before launch: untracked incoming collision at incoming.txt preserved at " \
+    "spawn collision should report the preserved secondmate file"
+  [ "$(head_of "$w/sm")" = "$before" ] || fail "spawn collision moved the secondmate HEAD"
+  backup=$(find "$w/sm/data/update-collision-backups" -type f -name incoming.txt -print -quit)
+  [ -n "$backup" ] || fail "spawn collision backup was not kept in the secondmate data directory"
+  [ "$(cat "$backup")" = "secondmate private file" ] || fail "spawn collision backup lost secondmate bytes"
+  assert_absent "$w/home/data/update-collision-backups" \
+    "spawn collision backup crossed into the primary data directory"
+  pass "spawn collision backups stay in the secondmate home"
+}
+
 # --- T12: a freshly seeded home reads clean once the primary ignores the marker -
 # The seed marker used to leave every home permanently dirty: bin/fm-fleet-sync.sh
 # and any other plain `git status --porcelain` check counts the untracked marker,
@@ -857,6 +925,8 @@ test_nudge_retry_uses_fresh_herdr_endpoint_after_respawn
 test_bootstrap_sweep_surfaces_skipped_home
 test_spawn_fast_forwards_before_launch
 test_spawn_warns_when_sync_skipped_before_launch
+test_bootstrap_collision_backup_stays_in_secondmate_home
+test_spawn_collision_backup_stays_in_secondmate_home
 test_seed_marker_clean_when_gitignored
 test_seed_marker_converges_existing_home
 test_seed_marker_does_not_mask_real_dirt

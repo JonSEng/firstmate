@@ -12,7 +12,9 @@ This section is the single owner of the top-level operational-home layout; produ
 The tracked code root contains the shared instruction, skill, documentation, workflow, and `bin/` surfaces, while each effective `FM_HOME` contains private operational directories.
 `data/` holds durable private fleet records such as the project and secondmate registries, captain preferences, optional shared captain preferences, learnings, backlog, briefs, and scout reports.
 `state/` holds volatile runtime records such as task metadata, append-only status events, endpoint signals, watcher and wake-queue coordination, away-mode state, generated X-mode artifacts, private secondmate config-reread generations with their retry and quarantine state, and parent-owned secondmate pending-reply records under `state/pending-replies/` (`bin/fm-pending-reply-lib.sh`).
-`config/` holds local gitignored operating choices, and `projects/` holds the local project clones that Firstmate reads but changes only through the narrow guarded and concrete captain-approved exceptions in `AGENTS.md`.
+`config/` holds local gitignored operating choices, and `projects/` holds the local project clones that Firstmate reads but changes only through the guarded exceptions in `AGENTS.md`.
+The tracked root `.gitignore` keeps `.env`, `.env.*` variants, and `logs/` out of version control.
+The `.env` file remains the only environment file that activates X mode; `.env.*` variants are ignored local files and do not activate it.
 
 `bin/fm-spawn.sh` owns the base task-metadata fields it emits, while the runtime-backend section below owns backend-specific fields and selector interpretation.
 The producing PR and X helpers own the fields they append, `bin/fm-classify-lib.sh` owns status-event vocabulary, and `bin/fm-crew-state.sh` owns current-state reconciliation.
@@ -22,6 +24,19 @@ Wake, watcher, away-mode, and X-specific state mechanics remain with their named
 `docs/sessionstart-nudge.md` owns the native session-open adapter mechanics that nudge the digest command.
 `AGENTS.md` retains the run-once and read-once operator rules, lock-refusal safety, installation consent, and direct-report recovery boundaries because those facts apply at every session start.
 Ordinary dead-direct-report recovery is owned by `stuck-crewmate-recovery`, while persistent-secondmate recovery is owned by `secondmate-provisioning`.
+
+## Primary self-scheduling (config/primary-self-scheduling)
+
+The local, gitignored `config/primary-self-scheduling` presence flag authorizes the primary in that home to enqueue session-local prompts for itself through Claude's `CronCreate` tool.
+While the flag is present, the guard also denies `TaskCreate` and `TaskUpdate`; without it, those exact names remain available solely for the harness's session-local todo list.
+It is default-off, per-home, and not inherited by secondmate homes.
+Create it only after the captain authorizes primary self-scheduling in that home.
+
+The flag does not authorize delegation or durable schedules.
+`bin/fm-subagent-pretool-check.sh` allows only an exact `CronCreate` stdin payload with non-empty `cron` and `prompt` strings, optional boolean `recurring`, and absent or false `durable`.
+Every other delegation-shaped tool and every uninspectable, expanded, malformed, or durable schedule remains denied.
+If a local Claude `permissions.deny` list removes `CronCreate` from the schema, remove only that entry to use self-scheduling and retain the delegation entries.
+[`subagent-guard.md`](subagent-guard.md#primary-self-scheduling-opt-in) owns the safety rationale and complete guard contract.
 
 ## Pi Calm preference (config/calm)
 
@@ -221,6 +236,10 @@ For Kimi crews, `fm-spawn.sh` runs `fm-kimi-turnend-hook.sh install`, drops a pe
 Kimi continues to use the captain's normal Kimi home, including the existing config, skills, and memory; Firstmate does not create an isolated Kimi home.
 The Kimi installer requires an existing regular non-symlink `~/.kimi-code/config.toml`, `python3` with `tomllib`, and `jq`; it validates but never serializes the captain's TOML and refuses before writing when the config is missing, malformed, or surprising or when either tool requirement is unavailable.
 Its `remove` action excises only the marker-delimited Firstmate region and removes Firstmate's hook files.
+For Pi secondmate launches, `fm-spawn.sh` starts Pi with `-e` pointed at the secondmate home's own tracked `.pi/extensions/fm-primary-pi-watch.ts` and `.pi/extensions/fm-primary-turnend-guard.ts`, both already present from the secondmate home's git worktree.
+For Codex secondmate launches, `fm-spawn.sh` adds `--dangerously-bypass-hook-trust` so the tracked project Stop hook loads without an operator interaction.
+Before endpoint creation it refuses a home whose tracked Codex hook, turn-end guard, or checkpoint helper is missing, non-executable, or lacks the required marker-aware Codex Stop-guard and bounded-checkpoint contract; the full supervision behavior is in [`turnend-guard.md`](turnend-guard.md).
+An explicit raw Codex secondmate command must include that hook-trust flag, and all raw secondmate commands must invoke a direct adapter command without shell syntax or a command wrapper so the required supervision surface remains inspectable.
 For Pi and pi-signed secondmate launches, `fm-spawn.sh` starts the selected executable with `-e` pointed at the secondmate home's own tracked `.pi/extensions/fm-primary-pi-watch.ts` and `.pi/extensions/fm-primary-turnend-guard.ts`, both already present from the secondmate home's git worktree.
 
 ## Crew dispatch profiles (config/crew-dispatch.json)

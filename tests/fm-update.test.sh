@@ -6,8 +6,12 @@
 #   - The running firstmate repo (on its default branch) fast-forwards from
 #     origin; a leased secondmate home (detached HEAD on the default branch)
 #     fast-forwards the same way.
-#   - FAST-FORWARD ONLY: a dirty, diverged, offline, or wrong-branch target is
-#     skipped and reported, never forced or stashed, so unlanded work survives.
+#   - FAST-FORWARD ONLY: a tracked-dirty, diverged, offline, or wrong-branch
+#     target is skipped and reported, never forced or stashed, so unlanded work
+#     survives.
+#   - Unrelated untracked files do not block an update. An incoming file adopts
+#     identical local bytes silently, while different local bytes move to a
+#     dated data/ backup and stop with one exact restore command.
 #   - The update is a single-parent fast-forward (never a merge commit) and a
 #     fast-forward of one worktree never disturbs another worktree's checkout
 #     or the shared default branch.
@@ -87,9 +91,32 @@ bump_origin() {
   git -C "$w/seed" push -q origin main
 }
 
+add_origin_file() {
+  local w=$1 path=$2 content=$3
+  mkdir -p "$(dirname "$w/seed/$path")"
+  printf '%s\n' "$content" > "$w/seed/$path"
+  git -C "$w/seed" add -- "$path"
+  git -C "$w/seed" commit -qm "add-$path"
+  git -C "$w/seed" push -q origin main
+}
+
+add_origin_symlink() {
+  local w=$1 path=$2 target=$3
+  mkdir -p "$(dirname "$w/seed/$path")"
+  ln -s "$target" "$w/seed/$path"
+  git -C "$w/seed" add -- "$path"
+  git -C "$w/seed" commit -qm "add-$path"
+  git -C "$w/seed" push -q origin main
+}
+
 run_update() {
   local w=$1
   FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" "$UPDATE" 2>/dev/null
+}
+
+run_update_with_data_override() {
+  local w=$1 data=$2
+  FM_ROOT_OVERRIDE="$w/main" FM_HOME="$w/home" FM_DATA_OVERRIDE="$data" "$UPDATE" 2>/dev/null
 }
 
 # --- T1: main + secondmate behind, instruction change; FF, not a merge ------
@@ -158,6 +185,339 @@ test_dirty_secondmate_skipped() {
   grep -q 'uncommitted local edit' "$w/sm1/AGENTS.md" \
     || fail "dirty edit was discarded"
   pass "T4 dirty secondmate skipped, local edit preserved"
+}
+
+test_unrelated_untracked_file_does_not_block_update() {
+  local w out
+  w=$(new_world untracked-unrelated)
+  add_origin_file "$w" ".agents/skills/new-skill/SKILL.md" "upstream skill"
+  printf 'operator reference\n' > "$w/main/operator notes.txt"
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: updated " "unrelated untracked file did not block update"
+  [ "$(cat "$w/main/operator notes.txt")" = "operator reference" ] \
+    || fail "unrelated untracked file changed during update"
+  pass "unrelated untracked file survives and does not block a safe update"
+}
+
+test_identical_untracked_incoming_file_is_adopted() {
+  local w out path
+  w=$(new_world untracked-identical)
+  path=".agents/skills/ahoy/SKILL.md"
+  add_origin_file "$w" "$path" "verified fleet update"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf 'verified fleet update\n' > "$w/main/$path"
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: updated " "identical untracked incoming file was adopted"
+  assert_not_contains "$out" "untracked incoming collision" "identical bytes were reported as a collision"
+  git -C "$w/main" ls-files --error-unmatch -- "$path" >/dev/null 2>&1 \
+    || fail "identical incoming file is not tracked after update"
+  [ "$(cat "$w/main/$path")" = "verified fleet update" ] \
+    || fail "adopted incoming file bytes changed"
+  pass "identical untracked incoming file is adopted silently"
+}
+
+test_different_untracked_incoming_file_is_backed_up_and_refused() {
+  local w out retry path backup_root backup expected_restore before path_display
+  w=$(new_world untracked-different)
+  path=".agents/skills/ahoy local/SKILL café.md"
+  add_origin_file "$w" "$path" "public recap contract"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf 'captain verified-fleet contract\n' > "$w/main/$path"
+  before=$(git -C "$w/main" rev-parse HEAD)
+
+  out=$(run_update "$w")
+
+  printf -v path_display '%q' "$path"
+  assert_contains "$out" "firstmate: skipped: untracked incoming collision at $path_display preserved at " \
+    "different untracked incoming file refused with its path"
+  [ "$(git -C "$w/main" rev-parse HEAD)" = "$before" ] \
+    || fail "refused update moved HEAD"
+  [ ! -e "$w/main/$path" ] \
+    || fail "different untracked incoming file remained in the collision path"
+  backup_root="$w/home/data/update-collision-backups"
+  backup=$(find "$backup_root" -type f -name 'SKILL café.md' -print -quit)
+  [ -n "$backup" ] || fail "different untracked incoming file was not backed up under data/"
+  [ "$(cat "$backup")" = "captain verified-fleet contract" ] \
+    || fail "untracked-collision backup did not preserve the local bytes"
+  printf -v expected_restore 'mv -- %q %q' "$backup" "$w/main/$path"
+  assert_contains "$out" "restore with: $expected_restore" \
+    "collision refusal did not provide the exact restore command"
+
+  retry=$(run_update "$w")
+  assert_contains "$retry" "firstmate: updated " "update did not succeed after preserving the collision"
+  [ "$(cat "$backup")" = "captain verified-fleet contract" ] \
+    || fail "successful retry removed the collision backup"
+  [ "$(cat "$w/main/$path")" = "public recap contract" ] \
+    || fail "successful retry did not adopt the tracked incoming file"
+  pass "different untracked incoming file is preserved, refused, and retryable"
+}
+
+test_primary_collision_uses_effective_data_override() {
+  local w out path backup
+  w=$(new_world primary-data-override)
+  path='.agents/skills/new/SKILL.md'
+  add_origin_file "$w" "$path" "public recap contract"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf 'captain verified-fleet contract\n' > "$w/main/$path"
+
+  out=$(run_update_with_data_override "$w" "$w/effective-data")
+
+  assert_contains "$out" "firstmate: skipped: untracked incoming collision at $path preserved at " \
+    "primary collision should be preserved under the effective data directory"
+  backup=$(find "$w/effective-data/update-collision-backups" -type f -name SKILL.md -print -quit)
+  [ -n "$backup" ] || fail "primary collision backup did not use FM_DATA_OVERRIDE"
+  [ "$(cat "$backup")" = "captain verified-fleet contract" ] \
+    || fail "effective-data collision backup lost primary bytes"
+  assert_absent "$w/home/data/update-collision-backups" \
+    "primary collision backup ignored FM_DATA_OVERRIDE"
+  pass "primary collision backups use the effective data directory"
+}
+
+test_symlink_ancestor_refuses_without_touching_target() {
+  local w out path before
+  w=$(new_world untracked-symlink-ancestor)
+  path="incoming/SKILL.md"
+  add_origin_file "$w" "$path" "upstream skill"
+  mkdir -p "$w/escape"
+  printf 'outside bytes\n' > "$w/escape/SKILL.md"
+  ln -s "$w/escape" "$w/main/incoming"
+  before=$(cat "$w/escape/SKILL.md")
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: skipped: incoming collision has an untracked symlink ancestor at incoming" \
+    "symlink ancestor is rejected before collision handling"
+  [ "$(cat "$w/escape/SKILL.md")" = "$before" ] \
+    || fail "symlink ancestor target changed during collision handling"
+  [ ! -e "$w/home/data/update-collision-backups" ] \
+    || fail "symlink ancestor collision created a backup"
+  pass "symlink ancestors are rejected without touching their targets"
+}
+
+test_tracked_symlink_ancestor_transitions_to_directory() {
+  local w out path
+  w=$(new_world tracked-symlink-ancestor)
+  path="incoming/SKILL.md"
+  ln -s former-target "$w/seed/incoming"
+  git -C "$w/seed" add -- incoming
+  git -C "$w/seed" commit -qm tracked-symlink
+  git -C "$w/seed" push -q origin main
+  git -C "$w/main" pull -q --ff-only origin main
+  git -C "$w/seed" rm -q -- incoming
+  mkdir -p "$w/seed/incoming"
+  printf 'upstream skill\n' > "$w/seed/$path"
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm tracked-symlink-to-directory
+  git -C "$w/seed" push -q origin main
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: updated " "tracked symlink transition fast-forwarded"
+  [ -d "$w/main/incoming" ] || fail "tracked symlink was not replaced by a directory"
+  [ "$(cat "$w/main/$path")" = "upstream skill" ] \
+    || fail "tracked symlink transition did not install the incoming file"
+  pass "tracked symlink ancestors transition safely to directories"
+}
+
+test_tracked_directory_transitions_without_relocation() {
+  local w out path kind
+  for kind in file symlink; do
+    w=$(new_world "tracked-directory-$kind")
+    path="incoming/$kind"
+    mkdir -p "$w/seed/incoming"
+    printf 'tracked descendant\n' > "$w/seed/$path"
+    git -C "$w/seed" add -- incoming
+    git -C "$w/seed" commit -qm "tracked-directory-$kind"
+    git -C "$w/seed" push -q origin main
+    git -C "$w/main" pull -q --ff-only origin main
+    git -C "$w/seed" rm -qr incoming
+    if [ "$kind" = file ]; then
+      printf 'upstream file\n' > "$w/seed/incoming"
+    else
+      ln -s upstream-target "$w/seed/incoming"
+    fi
+    git -C "$w/seed" add -A
+    git -C "$w/seed" commit -qm "tracked-directory-to-$kind"
+    git -C "$w/seed" push -q origin main
+
+    out=$(run_update "$w")
+
+    assert_contains "$out" "firstmate: updated " "tracked directory transitioned to $kind"
+    [ ! -e "$w/home/data/update-collision-backups" ] \
+      || fail "tracked directory transition to $kind relocated tracked content"
+    if [ "$kind" = file ]; then
+      [ "$(cat "$w/main/incoming")" = "upstream file" ] \
+        || fail "tracked directory was not replaced by the incoming file"
+    else
+      [ -L "$w/main/incoming" ] && [ "$(readlink "$w/main/incoming")" = "upstream-target" ] \
+        || fail "tracked directory was not replaced by the incoming symlink"
+    fi
+  done
+  pass "tracked directories transition to files and symlinks without relocation"
+}
+
+test_tracked_directory_with_untracked_child_refuses_without_relocation() {
+  local w out before
+  w=$(new_world tracked-directory-with-untracked-child)
+  mkdir -p "$w/seed/incoming"
+  printf 'tracked descendant\n' > "$w/seed/incoming/tracked"
+  git -C "$w/seed" add -- incoming
+  git -C "$w/seed" commit -qm tracked-directory
+  git -C "$w/seed" push -q origin main
+  git -C "$w/main" pull -q --ff-only origin main
+  printf 'local child\n' > "$w/main/incoming/local"
+  git -C "$w/seed" rm -qr incoming
+  printf 'upstream file\n' > "$w/seed/incoming"
+  git -C "$w/seed" add -A
+  git -C "$w/seed" commit -qm tracked-directory-to-file
+  git -C "$w/seed" push -q origin main
+  before=$(git -C "$w/main" rev-parse HEAD)
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: skipped: fast-forward failed: " \
+    "mixed tracked directory is refused without relocation"
+  [ "$(git -C "$w/main" rev-parse HEAD)" = "$before" ] \
+    || fail "mixed tracked directory refusal moved HEAD"
+  [ "$(cat "$w/main/incoming/tracked")" = "tracked descendant" ] \
+    || fail "mixed tracked directory refusal removed tracked content"
+  [ "$(cat "$w/main/incoming/local")" = "local child" ] \
+    || fail "mixed tracked directory refusal removed untracked content"
+  [ ! -e "$w/home/data/update-collision-backups" ] \
+    || fail "mixed tracked directory refusal relocated tracked content"
+  pass "mixed tracked directories are refused without relocating content"
+}
+
+test_untracked_regular_parent_is_backed_up_and_refused() {
+  local w out retry path backup expected_restore before
+  w=$(new_world untracked-regular-parent)
+  path="incoming/SKILL.md"
+  add_origin_file "$w" "$path" "upstream skill"
+  printf 'local parent blocker\n' > "$w/main/incoming"
+  before=$(git -C "$w/main" rev-parse HEAD)
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: skipped: untracked incoming collision at incoming preserved at " \
+    "untracked parent blocker was preserved and refused"
+  [ "$(git -C "$w/main" rev-parse HEAD)" = "$before" ] \
+    || fail "parent-blocker refusal moved HEAD"
+  [ ! -e "$w/main/incoming" ] || fail "untracked parent blocker remained in the collision path"
+  backup=$(find "$w/home/data/update-collision-backups" -type f -name incoming -print -quit)
+  [ -n "$backup" ] || fail "untracked parent blocker was not backed up"
+  [ "$(cat "$backup")" = "local parent blocker" ] \
+    || fail "untracked parent blocker backup lost local bytes"
+  printf -v expected_restore 'mv -- %q %q' "$backup" "$w/main/incoming"
+  assert_contains "$out" "restore with: $expected_restore" \
+    "parent-blocker refusal did not provide the exact restore command"
+
+  retry=$(run_update "$w")
+  assert_contains "$retry" "firstmate: updated " "parent-blocker retry did not succeed"
+  [ "$(cat "$w/main/$path")" = "upstream skill" ] \
+    || fail "parent-blocker retry did not install the incoming file"
+  pass "untracked regular parent blockers are preserved, refused, and retryable"
+}
+
+test_incoming_symlink_is_not_adopted() {
+  local w out retry path backup
+  w=$(new_world untracked-incoming-symlink)
+  path=".agents/skills/ahoy/SKILL.md"
+  add_origin_symlink "$w" "$path" "identical-local-bytes"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf '%s' "identical-local-bytes" > "$w/main/$path"
+
+  out=$(run_update "$w")
+
+  assert_contains "$out" "firstmate: skipped: untracked incoming collision at $path preserved at " \
+    "incoming symlink is refused instead of adopted"
+  [ ! -e "$w/main/$path" ] \
+    || fail "incoming symlink collision remained in the tracked path"
+  backup=$(find "$w/home/data/update-collision-backups" -type f -name SKILL.md -print -quit)
+  [ "$(cat "$backup")" = "identical-local-bytes" ] \
+    || fail "incoming symlink collision backup lost local bytes"
+
+  retry=$(run_update "$w")
+  assert_contains "$retry" "firstmate: updated " "retry did not install incoming symlink"
+  [ -L "$w/main/$path" ] || fail "incoming symlink was not installed after retry"
+  pass "incoming symlinks are never silently adopted"
+}
+
+test_adoption_rollback_preserves_original_node() {
+  local w path base before_metadata after_metadata
+  w=$(new_world untracked-adoption-rollback)
+  path=".agents/skills/ahoy/SKILL.md"
+  add_origin_file "$w" "$path" "verified fleet update"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf 'verified fleet update\n' > "$w/main/$path"
+  chmod 0751 "$w/main/$path"
+  touch -t 202501010101 "$w/main/$path"
+  ln "$w/main/$path" "$w/main/original-witness"
+  before_metadata=$(stat -c '%a:%Y' "$w/main/$path")
+  git -C "$w/main" fetch -q origin
+  base=origin/main
+  FM_ROOT="$w/main" FM_HOME="$w/home" . "$ROOT/bin/fm-ff-lib.sh"
+
+  prepare_incoming_untracked_files "$w/main" firstmate "$base" "$w/home/data" \
+    || fail "rollback fixture could not prepare identical incoming file"
+  remove_adopted_untracked_files "$w/main" firstmate "$base" "$w/home/data" \
+    || fail "rollback fixture could not stage identical incoming file"
+  restore_adopted_untracked_files "$w/main" \
+    || fail "rollback fixture could not restore identical incoming file"
+
+  [ "$w/main/$path" -ef "$w/main/original-witness" ] \
+    || fail "rollback replacement lost the original hardlink identity"
+  after_metadata=$(stat -c '%a:%Y' "$w/main/$path")
+  [ "$after_metadata" = "$before_metadata" ] \
+    || fail "rollback replacement lost the original mode or timestamp"
+  [ "$(cat "$w/main/$path")" = "verified fleet update" ] \
+    || fail "rollback replacement lost the original bytes"
+  pass "adoption rollback restores the original node losslessly"
+}
+
+test_adoption_revalidates_staged_file_before_discard() {
+  local w path base out backup
+  w=$(new_world untracked-adoption-revalidation)
+  path=".agents/skills/ahoy/SKILL.md"
+  add_origin_file "$w" "$path" "verified fleet update"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf 'verified fleet update\n' > "$w/main/$path"
+  git -C "$w/main" fetch -q origin
+  base=origin/main
+  FM_ROOT="$w/main" FM_HOME="$w/home" . "$ROOT/bin/fm-ff-lib.sh"
+
+  prepare_incoming_untracked_files "$w/main" firstmate "$base" "$w/home/data" \
+    || fail "revalidation fixture could not prepare identical incoming file"
+  printf 'changed after comparison\n' > "$w/main/$path"
+  out=$(remove_adopted_untracked_files "$w/main" firstmate "$base" "$w/home/data" 2>&1) \
+    && fail "staged revalidation accepted changed local content"
+
+  assert_contains "$out" "firstmate: skipped: untracked incoming collision at $path preserved at " \
+    "staged revalidation did not report the changed collision"
+  [ ! -e "$w/main/$path" ] || fail "changed local content remained in the collision path"
+  backup=$(find "$w/home/data/update-collision-backups" -type f -name SKILL.md -print -quit)
+  [ "$(cat "$backup")" = "changed after comparison" ] \
+    || fail "staged revalidation discarded changed local content"
+  pass "adoption revalidates staged files before discarding them"
+}
+
+test_collision_diagnostic_escapes_control_paths() {
+  local w out path path_display
+  w=$(new_world untracked-control-path)
+  path=$'.agents/skills/line\nbreak/SKILL.md'
+  add_origin_file "$w" "$path" "upstream skill"
+  mkdir -p "$(dirname "$w/main/$path")"
+  printf 'local skill\n' > "$w/main/$path"
+
+  out=$(run_update "$w")
+
+  printf -v path_display '%q' "$path"
+  assert_contains "$out" "collision at $path_display preserved at " \
+    "collision diagnostic escapes newline-bearing paths"
+  pass "collision diagnostics render control paths unambiguously"
 }
 
 # --- T5: diverged secondmate is skipped, its commit preserved --------------
@@ -294,6 +654,19 @@ test_unsafe_secondmate_home_skipped_before_git_update() {
 test_updates_main_and_secondmate
 test_reread_gate_is_instruction_only
 test_dirty_secondmate_skipped
+test_unrelated_untracked_file_does_not_block_update
+test_identical_untracked_incoming_file_is_adopted
+test_different_untracked_incoming_file_is_backed_up_and_refused
+test_primary_collision_uses_effective_data_override
+test_symlink_ancestor_refuses_without_touching_target
+test_tracked_symlink_ancestor_transitions_to_directory
+test_tracked_directory_transitions_without_relocation
+test_tracked_directory_with_untracked_child_refuses_without_relocation
+test_untracked_regular_parent_is_backed_up_and_refused
+test_incoming_symlink_is_not_adopted
+test_adoption_rollback_preserves_original_node
+test_adoption_revalidates_staged_file_before_discard
+test_collision_diagnostic_escapes_control_paths
 test_diverged_secondmate_skipped
 test_idempotent_already_current
 test_registry_backstop_dedup_and_self_exclusion
