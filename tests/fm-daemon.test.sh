@@ -1699,6 +1699,19 @@ test_pane_is_busy_defaults_to_tmux_when_backend_omitted() {
   pass "pane_is_busy: omitted backend defaults to tmux for Grok's isolated fallback"
 }
 
+test_pane_is_busy_uses_supervisor_harness() {
+  (
+    fm_backend_busy_state() { printf 'unknown'; }
+    fm_backend_capture() { printf '✢ Pollinating… (16s · ↓ 1.1k tokens)\n'; }
+    pane_is_busy "captain-pane" tmux claude \
+      || fail "pane_is_busy missed the Claude elapsed spinner with a Claude supervisor harness"
+    if pane_is_busy "captain-pane" tmux codex; then
+      fail "pane_is_busy applied the Claude elapsed spinner to a Codex supervisor"
+    fi
+  ) || fail "supervisor harness pane_is_busy subshell failed"
+  pass "pane_is_busy: supervisor harness scopes the Claude elapsed spinner"
+}
+
 test_pane_input_pending_herdr_dispatch() {
   (
     fm_backend_composer_state() { [ "$1" = herdr ] && [ "$2" = "default:w1:p2" ] || fail "unexpected composer_state args: $1 $2"; printf 'pending'; }
@@ -1733,6 +1746,26 @@ test_inject_msg_herdr_busy_guard_defers() {
     fi
   ) || fail "herdr busy-guard inject_msg subshell failed"
   pass "inject_msg: herdr busy-guard defers before ever attempting a submit"
+}
+
+test_inject_msg_threads_supervisor_harness() {
+  local dir state
+  dir=$(make_supercase inject-supervisor-harness)
+  state="$dir/state"
+  afk_enter "$state"
+  (
+    fm_backend_target_exists() { return 0; }
+    pane_is_busy() { [ "${3:-}" = claude ] || fail "busy preflight lost the supervisor harness"; return 1; }
+    fm_backend_composer_state() { printf 'empty'; }
+    fm_backend_send_text_submit() {
+      [ "${8:-}" = claude ] || fail "submit fallback lost the supervisor harness"
+      printf 'empty'
+    }
+    FM_SUPERVISOR_BACKEND=tmux FM_SUPERVISOR_TARGET="captain-pane" \
+      FM_SUPERVISOR_HARNESS=claude inject_msg "hello" "$state" \
+      || fail "inject_msg failed after threading the supervisor harness"
+  ) || fail "supervisor harness inject_msg subshell failed"
+  pass "inject_msg: supervisor harness reaches preflight and submit fallback"
 }
 
 test_inject_msg_herdr_composer_guard_defers() {
@@ -1919,8 +1952,10 @@ test_discover_supervisor_target_herdr
 test_pane_is_busy_herdr_native_busy_state
 test_primary_busy_guard_is_harness_scoped
 test_pane_is_busy_defaults_to_tmux_when_backend_omitted
+test_pane_is_busy_uses_supervisor_harness
 test_pane_input_pending_herdr_dispatch
 test_inject_msg_herdr_busy_guard_defers
+test_inject_msg_threads_supervisor_harness
 test_inject_msg_herdr_composer_guard_defers
 test_inject_msg_herdr_pane_gone_defers
 test_inject_msg_herdr_submits_through_backend_dispatch

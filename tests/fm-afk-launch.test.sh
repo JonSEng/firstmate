@@ -822,6 +822,26 @@ unit_flag_write_failure_aborts() {
   rm -rf "$st"
 }
 
+unit_tmux_launch_threads_supervisor_harness() {
+  local st command_file
+  st=$(mktemp -d "${TMPDIR:-/tmp}/fm-afk-harness.XXXXXX")
+  command_file="$st/command"
+  FM_HOME="$st" FM_STATE_OVERRIDE="$st/state" FM_AFK_LAUNCH_ENTRY=/bin/true \
+    COMMAND_FILE="$command_file" bash -c '
+      . "$1"
+      fm_afk_launch_record_write() { return 0; }
+      fm_afk_launch_commit_terminal() { return 0; }
+      tmux() { [ "$1" = new-session ] && printf "%s" "$5" > "$COMMAND_FILE"; }
+      fm_afk_launch_create_tmux captain-pane tmux claude
+    ' _ "$LAUNCH"
+  if grep -Fq 'FM_SUPERVISOR_HARNESS=claude' "$command_file"; then
+    pass "tmux launch: supervisor harness reaches the detached daemon"
+  else
+    fail "tmux launch: detached daemon command lost the supervisor harness"
+  fi
+  rm -rf "$st"
+}
+
 # ---------------------------------------------------------------------------
 # E2E herdr: topology invariant.
 # ---------------------------------------------------------------------------
@@ -951,6 +971,7 @@ unit_clear_failure_aborts_entry
 unit_confirmed_absence_succeeds
 unit_incomplete_restore_retains_backup
 unit_flag_write_failure_aborts
+unit_tmux_launch_threads_supervisor_harness
 e2e_herdr
 e2e_tmux
 

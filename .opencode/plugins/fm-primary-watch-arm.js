@@ -379,8 +379,8 @@ function spawnArm(paths, sessionID, client, predecessorArmPid = "") {
 
 async function beginArm(paths, sessionID, client, predecessorArmPid) {
   if (!sessionID) return { status: "skipped", armChild: null };
-  if (!(await isPrimaryRoot(paths.root, paths.home))) return { status: "not-primary", armChild: null };
   if (!(await sessionOwnsLock(paths))) return { status: "read-only", armChild: null };
+  if (!(await isPrimaryRoot(paths.root, paths.home))) return { status: "not-primary", armChild: null };
   if (child) return { status: "existing", armChild: child };
   if (retryTimer) return { status: "retrying", armChild: null };
   if (!shouldArm(paths)) return { status: "not-needed", armChild: null };
@@ -393,6 +393,7 @@ function armAttempt(status, armChild, includeArmChild) {
 
 async function ensureArm(paths, sessionID, client, predecessorArmPid = "", includeArmChild = false) {
   let launchResult = null;
+  let coalesced = false;
   if (!launchInFlight) {
     const launch = beginArm(paths, sessionID, client, predecessorArmPid);
     launchInFlight = launch;
@@ -402,7 +403,11 @@ async function ensureArm(paths, sessionID, client, predecessorArmPid = "", inclu
       if (launchInFlight === launch) launchInFlight = null;
     }
   } else {
+    coalesced = true;
     launchResult = await launchInFlight;
+  }
+  if (coalesced && launchResult.status === "read-only") {
+    return ensureArm(paths, sessionID, client, predecessorArmPid, includeArmChild);
   }
   const armChild = launchResult.armChild;
   if (!armChild) {

@@ -14,6 +14,9 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 
 # Override fm_pane_is_busy for testing: FM_FAKE_PANE_BUSY=1 means busy.
 fm_pane_is_busy() {
+  if [ -n "${FM_EXPECT_BUSY_HARNESS:-}" ] && [ "${2:-}" != "$FM_EXPECT_BUSY_HARNESS" ]; then
+    fail "busy fallback received harness '${2:-}' instead of '$FM_EXPECT_BUSY_HARNESS'"
+  fi
   [ "${FM_FAKE_PANE_BUSY:-0}" = 1 ]
 }
 
@@ -69,11 +72,25 @@ test_busy_pane_pending_returns_empty() {
   # Now test the submit - write verdict to file to avoid nested $().
   PATH="$fakebin:$PATH" FM_FAKE_COMPOSER="$composer" FM_FAKE_SENT="$sent" \
     FM_FAKE_SWALLOW="$dir/.swallow" FM_FAKE_PERSIST_SWALLOW=1 FM_FAKE_PANE_BUSY=1 \
-    fm_tmux_submit_enter_core "win" 3 0.05 > "$vfile" 2>/dev/null
+    FM_EXPECT_BUSY_HARNESS=claude fm_tmux_submit_enter_core "win" 3 0.05 claude > "$vfile" 2>/dev/null
   [ "$(cat "$vfile")" = empty ] || fail "busy-pane pending should return empty, got '$(cat "$vfile")'"
   [ "$(grep -c '^Enter$' "$sent" 2>/dev/null || true)" -eq 3 ] \
     || fail "proven pending should consume the configured Enter retry budget"
   pass "fm_tmux_submit_enter_core: busy pane + pending composer returns empty (message queued)"
+}
+
+test_backend_adapter_threads_harness() {
+  (
+    FM_BACKEND_LIB_DIR="$ROOT/bin"
+    . "$ROOT/bin/backends/tmux.sh"
+    fm_tmux_submit_core() {
+      [ "${6:-}" = claude ] || fail "tmux backend adapter lost the harness"
+      printf 'empty'
+    }
+    [ "$(fm_backend_tmux_send_text_submit win message 1 0 0 captain claude)" = empty ] \
+      || fail "tmux backend adapter changed the submit verdict"
+  ) || fail "tmux backend harness adapter subshell failed"
+  pass "fm_backend_tmux_send_text_submit: harness reaches the busy fallback"
 }
 
 test_idle_pane_pending_returns_pending() {
@@ -238,14 +255,6 @@ test_claude_busy_signature_uses_real_capture_shapes() {
   printf 'Ctrl+c:cancel\n' > "$composer"
   pane_busy fallback || fail "no-harness fallback should retain Grok's shared signature"
 
-  # A supplied harness must never use another harness's signature. This is
-  # particularly important for Kimi: its idle key-tip rotation can include the
-  # same cancel token Grok uses to mean busy.
-  printf 'Working...\n' > "$composer"
-  pane_busy unknown kimi && fail "Kimi must ignore Pi's Working footer"
-  printf 'Ctrl+c:cancel\n' > "$composer"
-  pane_busy unknown kimi && fail "idle Kimi must ignore Grok's cancel footer"
-
   # Older Claude Code and the existing Pi and Grok signatures remain unchanged.
   printf 'esc to interrupt\n' > "$composer"
   pane_busy old-claude claude || fail "older Claude escape footer should be busy"
@@ -258,6 +267,7 @@ test_claude_busy_signature_uses_real_capture_shapes() {
 }
 
 test_busy_pane_pending_returns_empty
+test_backend_adapter_threads_harness
 test_idle_pane_pending_returns_pending
 test_busy_pane_composer_clears_first_try
 test_idle_pane_composer_clears_first_try

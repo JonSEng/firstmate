@@ -141,6 +141,11 @@ fm_afk_start_main() {
     fm_afk_clear_stale_artifacts "$FM_AFK_STATE"
   fi
 
+  if [ -z "${FM_SUPERVISOR_HARNESS:-}" ]; then
+    FM_SUPERVISOR_HARNESS=$("$FM_AFK_START_DIR/fm-harness.sh" 2>/dev/null || printf unknown)
+  fi
+  export FM_SUPERVISOR_HARNESS
+
   echo "afk: starting supervise daemon in foreground; keep this command as a tracked background session"
   exec "$FM_AFK_DAEMON"
 }
