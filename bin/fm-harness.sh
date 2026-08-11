@@ -27,6 +27,14 @@ FM_ROOT="${FM_ROOT_OVERRIDE:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 
+resolve_pi_identity() {
+  if [ "${PI_CODING_AGENT:-}" = "true" ] && [ "${FM_PI_HARNESS:-}" = pi-signed ]; then
+    echo pi-signed
+  else
+    echo pi
+  fi
+}
+
 detect_own() {
   # Layer 1: walk the parent chain and match the command name. Ancestry identifies
   # the current harness and must win over foreign markers inherited from its parent.
@@ -38,8 +46,9 @@ detect_own() {
       *codex*) echo codex; return ;;
       *opencode*) echo opencode; return ;;
       *grok*) echo grok; return ;;
-      pi-signed) echo pi; return ;;
-      pi) echo pi; return ;;
+      pi-signed|pi)
+        resolve_pi_identity
+        return ;;
       node*|python*)
         # Bare interpreter: match the harness name in its script path.
         args=$(ps -o args= -p "$pid" 2>/dev/null)
@@ -48,7 +57,7 @@ detect_own() {
           *codex*) echo codex; return ;;
           *opencode*) echo opencode; return ;;
           *grok*) echo grok; return ;;
-          *" pi "*|*/pi) echo pi; return ;;
+          *" pi "*|*/pi) resolve_pi_identity; return ;;
         esac ;;
     esac
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
@@ -59,7 +68,7 @@ detect_own() {
   # Layer 2: fall back to verified markers when a wrapper hides harness ancestry.
   [ "${CLAUDECODE:-}" = "1" ] && { echo claude; return; }
   if [ "${PI_CODING_AGENT:-}" = "true" ]; then
-    if [ "${FM_PI_HARNESS:-}" = pi-signed ]; then echo pi-signed; else echo pi; fi
+    resolve_pi_identity
     return
   fi
   # grok sets GROK_AGENT=1 for its child/tool processes (verified, grok 0.2.73).
