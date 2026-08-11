@@ -24,7 +24,8 @@ test_existing_adapter_templates_remain_available() {
 }
 
 make_home() {
-  local name=$1 home="$TMP_ROOT/$name/home"
+  local name=$1
+  local home="$TMP_ROOT/$name/home"
   mkdir -p "$home/data" "$home/state" "$home/config" "$home/projects"
   printf '%s\n' "$home"
 }

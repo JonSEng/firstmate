@@ -250,7 +250,8 @@ tracked_path() {
 }
 
 incoming_parent_state() {
-  local dir=$1 path=$2 current=$dir relative="" component
+  local dir=$1 path=$2
+  local current=$dir relative="" component
   local -a components
   IFS=/ read -r -a components <<< "$path"
   for component in "${components[@]:0:${#components[@]} - 1}"; do

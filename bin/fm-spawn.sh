@@ -502,7 +502,7 @@ RAW_LAUNCH_WORDS=()
 raw_secondmate_launch_is_direct() {
   local launch=$1 command
   case "$launch" in
-    *$'\n'*|*$'\r'*|*'|'*|*'&'*|*';'*|*'('*|*')'*|*'<'*|*'>'*|*'`'*|*'$'*|*'\\'*|*'"'*|*"'"*) return 1 ;;
+    *$'\n'*|*$'\r'*|*'|'*|*'&'*|*';'*|*'('*|*')'*|*'<'*|*'>'*|*'`'*|*'$'*|*"\\"*|*'"'*|*"'"*) return 1 ;;
   esac
   read -r -a RAW_LAUNCH_WORDS <<< "$launch"
   [ "${#RAW_LAUNCH_WORDS[@]}" -gt 0 ] || return 1
