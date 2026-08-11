@@ -53,5 +53,53 @@ test_kimi_adapter_is_refused_for_all_launch_kinds() {
   pass "fm-spawn: Kimi is refused for ordinary crewmate and secondmate launches"
 }
 
+test_harness_detection_prefers_ancestry_to_foreign_markers() {
+  local dir fakebin cfg out
+  dir="$TMP_ROOT/detection"
+  fakebin=$(fm_fakebin "$dir")
+  cfg="$dir/config"
+  mkdir -p "$cfg"
+  cat > "$fakebin/ps" <<'SH'
+#!/usr/bin/env bash
+set -u
+field=
+pid=
+prev=
+for arg in "$@"; do
+  [ "$prev" = -o ] && field=$arg
+  [ "$prev" = -p ] && pid=$arg
+  prev=$arg
+done
+case "$FM_FAKE_HARNESS:$field" in
+  unknown:comm=) printf '/bin/bash\n' ;;
+  unknown:ppid=) printf '1\n' ;;
+  unknown:args=) printf 'bash\n' ;;
+  *:comm=) printf '/opt/%s/bin/%s\n' "$FM_FAKE_HARNESS" "$FM_FAKE_HARNESS" ;;
+esac
+SH
+  chmod +x "$fakebin/ps"
+
+  out=$(env -u CLAUDECODE -u PI_CODING_AGENT -u GROK_AGENT FM_FAKE_HARNESS=codex \
+    PATH="$fakebin:$PATH" FM_CONFIG_OVERRIDE="$cfg" "$ROOT/bin/fm-harness.sh")
+  [ "$out" = codex ] || fail "codex ancestry detection returned '$out'"
+  out=$(CLAUDECODE=1 FM_FAKE_HARNESS=codex PATH="$fakebin:$PATH" \
+    FM_CONFIG_OVERRIDE="$cfg" "$ROOT/bin/fm-harness.sh")
+  [ "$out" = codex ] || fail "foreign CLAUDECODE overrode codex ancestry, got '$out'"
+  out=$(CLAUDECODE=1 FM_FAKE_HARNESS=claude PATH="$fakebin:$PATH" \
+    FM_CONFIG_OVERRIDE="$cfg" "$ROOT/bin/fm-harness.sh")
+  [ "$out" = claude ] || fail "local claude ancestry returned '$out'"
+  out=$(CLAUDECODE=1 FM_FAKE_HARNESS=unknown PATH="$fakebin:$PATH" \
+    FM_CONFIG_OVERRIDE="$cfg" "$ROOT/bin/fm-harness.sh")
+  [ "$out" = claude ] || fail "CLAUDECODE fallback without known ancestry returned '$out'"
+  out=$(CLAUDECODE=1 FM_FAKE_HARNESS=codex PATH="$fakebin:$PATH" \
+    FM_HOME="$dir/home" "$ROOT/bin/fm-supervision-instructions.sh" --repair-line)
+  assert_contains "$out" "bin/fm-watch-checkpoint.sh" \
+    "foreign CLAUDECODE selected the wrong primary supervision guard"
+  assert_not_contains "$out" "bin/fm-watch-arm.sh" \
+    "Codex supervision must not use the Claude watcher arm"
+  pass "fm-harness: ancestry overrides a foreign marker while verified fallback remains intact"
+}
+
 test_existing_adapter_templates_remain_available
 test_kimi_adapter_is_refused_for_all_launch_kinds
+test_harness_detection_prefers_ancestry_to_foreign_markers
