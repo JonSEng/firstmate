@@ -112,6 +112,26 @@ test_non_main_default_branch_refreshes_before_branching() {
   pass "a stale pooled worktree resolves and refreshes a non-main default branch"
 }
 
+test_clean_local_only_pool_without_origin_spawns() {
+  local rec id out status before after
+  id='pool-local-only-r2'
+  rec=$(make_case local-only "$id")
+  read_case_record "$rec"
+  git -C "$POOL_DIR" remote remove origin
+  if git -C "$POOL_DIR" remote get-url origin >/dev/null 2>&1; then
+    fail "fixture still has an origin remote"
+  fi
+  before=$(git -C "$POOL_DIR" rev-parse HEAD)
+
+  out=$(run_spawn "$id" --mode no-mistakes --yolo off)
+  status=$?
+  expect_code 0 "$status" "a clean local-only pooled worktree should spawn without origin"
+  assert_contains "$out" "spawned $id" "local-only spawn did not report success"
+  after=$(git -C "$POOL_DIR" rev-parse HEAD)
+  [ "$after" = "$before" ] || fail "a no-origin spawn changed the clean local-only pooled worktree"
+  pass "a clean local-only pooled worktree without origin spawns successfully"
+}
+
 test_unreachable_origin_refuses_stale_pool_base() {
   local rec id out status before after
   id='pool-unreachable-origin-r2'
@@ -427,6 +447,7 @@ test_stale_pin_beside_other_dirt_reports_one_verdict() {
 
 test_stale_pool_base_refreshes_before_branching
 test_non_main_default_branch_refreshes_before_branching
+test_clean_local_only_pool_without_origin_spawns
 test_direct_pr_and_scout_refresh_before_launch
 test_dirty_pool_refuses_without_discarding_work
 test_unresolved_remote_default_refuses_pool

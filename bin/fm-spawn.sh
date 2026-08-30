@@ -1795,6 +1795,17 @@ EOF
 
 freshen_spawn_worktree_base() {  # <worktree>
   local worktree=$1 default target expected actual status
+  if ! git -C "$worktree" remote get-url origin >/dev/null 2>&1; then
+    status=$(git -C "$worktree" -c core.quotePath=false status --porcelain) || {
+      echo "error: could not inspect local-only pooled worktree '$worktree' before launch" >&2
+      return 1
+    }
+    if [ -n "$status" ]; then
+      echo "error: local-only pooled worktree '$worktree' is not clean; refusing to launch with uncommitted work" >&2
+      return 1
+    fi
+    return 0
+  fi
   if ! git -C "$worktree" fetch --quiet origin; then
     echo "error: could not fetch origin for pooled worktree '$worktree'; refusing to launch from a potentially stale base" >&2
     return 1
